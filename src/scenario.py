@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 try:
     import yaml
@@ -66,7 +66,7 @@ class ScenarioDefinition:
     acceptance: AcceptanceDefinition
 
 
-def _load_yaml_mapping(path: Path) -> dict[str, Any]:
+def _load_yaml_mapping(path: Path) -> Mapping[str, Any]:
     """Load a YAML document as plain data and require a top-level mapping."""
     if yaml is None:
         raise ScenarioValidationError("PyYAML is required to load scenario files.")
@@ -84,7 +84,21 @@ def _load_yaml_mapping(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def _required_mapping(source: dict[str, Any], field_name: str) -> dict[str, Any]:
+def _reject_unknown_fields(
+    source: Mapping[str, Any],
+    allowed_fields: frozenset[str],
+    section_name: str,
+) -> None:
+    """Reject fields outside the trusted scenario schema."""
+    unknown_fields = sorted(set(source) - allowed_fields)
+    if unknown_fields:
+        joined_fields = ", ".join(unknown_fields)
+        raise ScenarioValidationError(
+            f"Unsupported field(s) in {section_name}: {joined_fields}."
+        )
+
+
+def _required_mapping(source: Mapping[str, Any], field_name: str) -> Mapping[str, Any]:
     """Return a required child mapping."""
     if field_name not in source:
         raise ScenarioValidationError(f"Missing {field_name} section.")
@@ -103,7 +117,7 @@ def _required_mapping(source: dict[str, Any], field_name: str) -> dict[str, Any]
     return value
 
 
-def _required_field(source: dict[str, Any], field_name: str, section_name: str) -> Any:
+def _required_field(source: Mapping[str, Any], field_name: str, section_name: str) -> Any:
     """Return a required field from a section."""
     if field_name not in source:
         raise ScenarioValidationError(
@@ -113,7 +127,7 @@ def _required_field(source: dict[str, Any], field_name: str, section_name: str) 
     return source[field_name]
 
 
-def _required_string(source: dict[str, Any], field_name: str, section_name: str) -> str:
+def _required_string(source: Mapping[str, Any], field_name: str, section_name: str) -> str:
     """Return a required non-empty string field."""
     value = _required_field(source, field_name, section_name)
     if not isinstance(value, str) or not value.strip():
@@ -124,7 +138,7 @@ def _required_string(source: dict[str, Any], field_name: str, section_name: str)
     return value.strip()
 
 
-def _required_int(source: dict[str, Any], field_name: str, section_name: str) -> int:
+def _required_int(source: Mapping[str, Any], field_name: str, section_name: str) -> int:
     """Return a required integer field, rejecting booleans."""
     value = _required_field(source, field_name, section_name)
     if isinstance(value, bool) or not isinstance(value, int):
@@ -133,7 +147,7 @@ def _required_int(source: dict[str, Any], field_name: str, section_name: str) ->
     return value
 
 
-def _required_float(source: dict[str, Any], field_name: str, section_name: str) -> float:
+def _required_float(source: Mapping[str, Any], field_name: str, section_name: str) -> float:
     """Return a required numeric field, rejecting booleans."""
     value = _required_field(source, field_name, section_name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -142,7 +156,7 @@ def _required_float(source: dict[str, Any], field_name: str, section_name: str) 
     return float(value)
 
 
-def _required_bool(source: dict[str, Any], field_name: str, section_name: str) -> bool:
+def _required_bool(source: Mapping[str, Any], field_name: str, section_name: str) -> bool:
     """Return a required boolean field."""
     value = _required_field(source, field_name, section_name)
     if not isinstance(value, bool):
@@ -151,15 +165,45 @@ def _required_bool(source: dict[str, Any], field_name: str, section_name: str) -
     return value
 
 
-def load_scenario(path: str | Path) -> ScenarioDefinition:
-    """Load and validate one trusted structured scenario YAML file."""
-    data = _load_yaml_mapping(Path(path))
+def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
+    """Validate trusted scenario-shaped data from YAML or generated proposals."""
+    if not isinstance(data, Mapping):
+        raise ScenarioValidationError("Scenario data must be a mapping.")
+
+    _reject_unknown_fields(
+        data,
+        frozenset({"requirement", "mission", "trigger", "fault", "acceptance"}),
+        "scenario",
+    )
 
     requirement = _required_mapping(data, "requirement")
     mission = _required_mapping(data, "mission")
     trigger = _required_mapping(data, "trigger")
     fault = _required_mapping(data, "fault")
     acceptance = _required_mapping(data, "acceptance")
+
+    _reject_unknown_fields(requirement, frozenset({"id", "text"}), "requirement")
+    _reject_unknown_fields(mission, frozenset({"path"}), "mission")
+    _reject_unknown_fields(trigger, frozenset({"mission_sequence"}), "trigger")
+    _reject_unknown_fields(
+        fault,
+        frozenset({"type", "duration_seconds", "injected_fix_type"}),
+        "fault",
+    )
+    _reject_unknown_fields(
+        acceptance,
+        frozenset(
+            {
+                "gps_loss_fix_type_below",
+                "gps_recovery_fix_type_at_least",
+                "gps_recovery_satellites_greater_than",
+                "require_remained_armed",
+                "require_mission_progress_after_recovery",
+                "require_eventual_disarm",
+            }
+        ),
+        "acceptance",
+    )
 
     requirement_id = _required_string(requirement, "id", "requirement")
     requirement_text = _required_string(requirement, "text", "requirement")
@@ -244,6 +288,11 @@ def load_scenario(path: str | Path) -> ScenarioDefinition:
             ),
         ),
     )
+
+
+def load_scenario(path: str | Path) -> ScenarioDefinition:
+    """Load and validate one trusted structured scenario YAML file."""
+    return validate_scenario_data(_load_yaml_mapping(Path(path)))
 
 
 def execute_scenario(
