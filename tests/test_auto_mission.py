@@ -482,6 +482,8 @@ class AutoMissionTests(unittest.TestCase):
             connection,
             duration_seconds=5.0,
             timeout_seconds=30.0,
+            *,
+            injected_fix_type=1.0,
             progress_callback=None,
         ):
             operations.append(("inject_gps_outage", duration_seconds, timeout_seconds))

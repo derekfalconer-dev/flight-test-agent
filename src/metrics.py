@@ -39,10 +39,13 @@ def _observed_attribute(source: Any, attribute_name: str) -> Any:
     return getattr(source, attribute_name, _NOT_OBSERVED)
 
 
-def _gps_loss_criterion(outage_result: Any) -> CriterionResult:
+def _gps_loss_criterion(
+    outage_result: Any,
+    gps_loss_fix_type_below: int = GPS_LOST_FIX_TYPE_THRESHOLD,
+) -> CriterionResult:
     """Evaluate whether GPS loss was observed."""
     observed_fix_type = _observed_attribute(outage_result, "observed_loss_fix_type")
-    expected = f"fix_type < {GPS_LOST_FIX_TYPE_THRESHOLD}"
+    expected = f"fix_type < {gps_loss_fix_type_below}"
 
     if observed_fix_type is _NOT_OBSERVED:
         return CriterionResult("GPS loss observed", False, "not observed", expected)
@@ -59,15 +62,22 @@ def _gps_loss_criterion(outage_result: Any) -> CriterionResult:
 
     return CriterionResult(
         "GPS loss observed",
-        fix_type < GPS_LOST_FIX_TYPE_THRESHOLD,
+        fix_type < gps_loss_fix_type_below,
         f"fix_type={fix_type}",
         expected,
     )
 
 
-def _outage_duration_criterion(outage_result: Any) -> CriterionResult:
+def _outage_duration_criterion(
+    outage_result: Any,
+    required_duration_seconds: Any = _NOT_OBSERVED,
+) -> CriterionResult:
     """Evaluate whether the requested outage duration was achieved."""
-    requested_duration = _observed_attribute(outage_result, "requested_duration_seconds")
+    requested_duration = (
+        required_duration_seconds
+        if required_duration_seconds is not _NOT_OBSERVED
+        else _observed_attribute(outage_result, "requested_duration_seconds")
+    )
     actual_duration = _observed_attribute(
         outage_result,
         "actual_outage_duration_seconds",
@@ -100,14 +110,18 @@ def _outage_duration_criterion(outage_result: Any) -> CriterionResult:
     )
 
 
-def _gps_recovery_criterion(outage_result: Any) -> CriterionResult:
+def _gps_recovery_criterion(
+    outage_result: Any,
+    gps_recovery_fix_type_at_least: int = GPS_LOST_FIX_TYPE_THRESHOLD,
+    gps_recovery_satellites_greater_than: int = 0,
+) -> CriterionResult:
     """Evaluate whether GPS recovered after restoration."""
     gps_restored = _observed_attribute(outage_result, "gps_restored")
     recovered_fix_type = _observed_attribute(outage_result, "recovered_fix_type")
     recovered_satellites = _observed_attribute(outage_result, "recovered_satellites")
     expected = (
-        f"gps_restored is True, fix_type >= {GPS_LOST_FIX_TYPE_THRESHOLD}, "
-        "and satellites > 0"
+        f"gps_restored is True, fix_type >= {gps_recovery_fix_type_at_least}, "
+        f"and satellites > {gps_recovery_satellites_greater_than}"
     )
 
     if (
@@ -134,8 +148,8 @@ def _gps_recovery_criterion(outage_result: Any) -> CriterionResult:
 
     passed = (
         gps_restored is True
-        and fix_type >= GPS_LOST_FIX_TYPE_THRESHOLD
-        and satellites > 0
+        and fix_type >= gps_recovery_fix_type_at_least
+        and satellites > gps_recovery_satellites_greater_than
     )
     return CriterionResult(
         "GPS recovery",
@@ -145,8 +159,19 @@ def _gps_recovery_criterion(outage_result: Any) -> CriterionResult:
     )
 
 
-def _vehicle_remained_controlled_criterion(result: Any) -> CriterionResult:
+def _vehicle_remained_controlled_criterion(
+    result: Any,
+    required: bool = True,
+) -> CriterionResult:
     """Evaluate whether the vehicle was not lost during the outage."""
+    if not required:
+        return CriterionResult(
+            "Vehicle remained controlled",
+            True,
+            "not required",
+            "not required",
+        )
+
     remained_armed = _observed_attribute(result, "remained_armed_during_outage")
     expected = "True"
 
@@ -166,9 +191,20 @@ def _vehicle_remained_controlled_criterion(result: Any) -> CriterionResult:
     )
 
 
-def _mission_resumed_criterion(result: Any) -> CriterionResult:
+def _mission_resumed_criterion(
+    result: Any,
+    required: bool = True,
+    trigger_sequence_override: Any = _NOT_OBSERVED,
+) -> CriterionResult:
     """Evaluate whether mission progress resumed after GPS restoration."""
-    trigger_sequence = _observed_attribute(result, "outage_trigger_sequence")
+    if not required:
+        return CriterionResult("Mission resumed", True, "not required", "not required")
+
+    trigger_sequence = (
+        trigger_sequence_override
+        if trigger_sequence_override is not _NOT_OBSERVED
+        else _observed_attribute(result, "outage_trigger_sequence")
+    )
     post_recovery_sequences = _observed_attribute(
         result,
         "mission_progress_after_recovery",
@@ -212,8 +248,11 @@ def _mission_resumed_criterion(result: Any) -> CriterionResult:
     )
 
 
-def _safe_completion_criterion(result: Any) -> CriterionResult:
+def _safe_completion_criterion(result: Any, required: bool = True) -> CriterionResult:
     """Evaluate whether safe terminal behavior was eventually observed."""
+    if not required:
+        return CriterionResult("Safe completion", True, "not required", "not required")
+
     eventually_disarmed = _observed_attribute(result, "eventually_disarmed")
     expected = "True"
 
@@ -246,19 +285,100 @@ def _format_summary(requirement_id: str, criteria: tuple[CriterionResult, ...]) 
     return "\n".join(lines).rstrip()
 
 
-def evaluate_req_nav_001(result: Any) -> RequirementEvaluation:
+def _scenario_acceptance_value(scenario: Any, field_name: str, default: Any) -> Any:
+    """Return a scenario acceptance value or a deterministic default."""
+    acceptance = _observed_attribute(scenario, "acceptance")
+    if acceptance is _NOT_OBSERVED:
+        return default
+
+    value = _observed_attribute(acceptance, field_name)
+    return default if value is _NOT_OBSERVED else value
+
+
+def _scenario_fault_duration(scenario: Any) -> Any:
+    """Return scenario fault duration when supplied."""
+    fault = _observed_attribute(scenario, "fault")
+    if fault is _NOT_OBSERVED:
+        return _NOT_OBSERVED
+
+    return _observed_attribute(fault, "duration_seconds")
+
+
+def _scenario_trigger_sequence(scenario: Any) -> Any:
+    """Return scenario trigger sequence when supplied."""
+    trigger = _observed_attribute(scenario, "trigger")
+    if trigger is _NOT_OBSERVED:
+        return _NOT_OBSERVED
+
+    return _observed_attribute(trigger, "mission_sequence")
+
+
+def evaluate_req_nav_001(result: Any, scenario: Any = None) -> RequirementEvaluation:
     """Evaluate REQ-NAV-001 from completed GPS-outage mission result data only."""
     outage_result = _observed_attribute(result, "outage_result")
     if outage_result is _NOT_OBSERVED:
         outage_result = None
 
     criteria = (
-        _gps_loss_criterion(outage_result),
-        _outage_duration_criterion(outage_result),
-        _gps_recovery_criterion(outage_result),
-        _vehicle_remained_controlled_criterion(result),
-        _mission_resumed_criterion(result),
-        _safe_completion_criterion(result),
+        _gps_loss_criterion(
+            outage_result,
+            int(
+                _scenario_acceptance_value(
+                    scenario,
+                    "gps_loss_fix_type_below",
+                    GPS_LOST_FIX_TYPE_THRESHOLD,
+                )
+            ),
+        ),
+        _outage_duration_criterion(outage_result, _scenario_fault_duration(scenario)),
+        _gps_recovery_criterion(
+            outage_result,
+            int(
+                _scenario_acceptance_value(
+                    scenario,
+                    "gps_recovery_fix_type_at_least",
+                    GPS_LOST_FIX_TYPE_THRESHOLD,
+                )
+            ),
+            int(
+                _scenario_acceptance_value(
+                    scenario,
+                    "gps_recovery_satellites_greater_than",
+                    0,
+                )
+            ),
+        ),
+        _vehicle_remained_controlled_criterion(
+            result,
+            bool(
+                _scenario_acceptance_value(
+                    scenario,
+                    "require_remained_armed",
+                    True,
+                )
+            ),
+        ),
+        _mission_resumed_criterion(
+            result,
+            bool(
+                _scenario_acceptance_value(
+                    scenario,
+                    "require_mission_progress_after_recovery",
+                    True,
+                )
+            ),
+            _scenario_trigger_sequence(scenario),
+        ),
+        _safe_completion_criterion(
+            result,
+            bool(
+                _scenario_acceptance_value(
+                    scenario,
+                    "require_eventual_disarm",
+                    True,
+                )
+            ),
+        ),
     )
     passed = all(criterion.passed for criterion in criteria)
 

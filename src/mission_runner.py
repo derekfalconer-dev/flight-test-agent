@@ -33,6 +33,19 @@ try:
 except ModuleNotFoundError:
     from metrics import evaluate_req_nav_001  # type: ignore[no-redef]
 
+try:
+    from src.scenario import (
+        ScenarioValidationError,
+        execute_scenario,
+        load_scenario,
+    )
+except ModuleNotFoundError:
+    from scenario import (  # type: ignore[no-redef]
+        ScenarioValidationError,
+        execute_scenario,
+        load_scenario,
+    )
+
 
 MAV_CMD_NAV_WAYPOINT = 16
 MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
@@ -860,6 +873,8 @@ def execute_auto_mission_with_gps_outage(
     takeoff_staging_altitude_m: float = 3.0,
     timeout_seconds: float = DEFAULT_CONTROL_TIMEOUT_SECONDS,
     *,
+    outage_trigger_sequence: int = 2,
+    injected_fix_type: float = 1.0,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> AutoMissionGpsOutageResult:
     """Run an AUTO mission and inject a controlled SITL GPS outage at sequence 2."""
@@ -885,7 +900,7 @@ def execute_auto_mission_with_gps_outage(
 
     trigger_sequence = _wait_until_mission_sequence(
         connection,
-        2,
+        outage_trigger_sequence,
         timeout_seconds,
         progress_callback,
     )
@@ -894,6 +909,7 @@ def execute_auto_mission_with_gps_outage(
         connection,
         outage_duration_seconds,
         timeout_seconds,
+        injected_fix_type=injected_fix_type,
         progress_callback=progress_callback,
     )
 
@@ -965,9 +981,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Actually execute the bounded AUTO mission with controlled SITL GPS outage.",
     )
     parser.add_argument(
+        "--execute-scenario",
+        action="store_true",
+        help="Actually execute a structured scenario YAML using trusted primitives.",
+    )
+    parser.add_argument(
         "--mission",
         default=DEFAULT_AUTO_MISSION_PATH,
         help=f"QGC WPL 110 mission path. Defaults to {DEFAULT_AUTO_MISSION_PATH}.",
+    )
+    parser.add_argument(
+        "--scenario",
+        default="scenarios/req_nav_001.yaml",
+        help="Structured scenario YAML path. Defaults to scenarios/req_nav_001.yaml.",
     )
     parser.add_argument(
         "--altitude",
@@ -995,15 +1021,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    execution_flags = [args.execute, args.execute_auto, args.execute_gps_outage]
+    execution_flags = [
+        args.execute,
+        args.execute_auto,
+        args.execute_gps_outage,
+        args.execute_scenario,
+    ]
     if sum(1 for enabled in execution_flags if enabled) > 1:
-        parser.error("--execute, --execute-auto, and --execute-gps-outage are mutually exclusive.")
+        parser.error(
+            "--execute, --execute-auto, --execute-gps-outage, and "
+            "--execute-scenario are mutually exclusive."
+        )
 
     if not any(execution_flags):
         print(
             "No commands sent. Re-run with --execute for basic flight, "
-            "--execute-auto for AUTO mission execution, or "
-            "--execute-gps-outage for AUTO mission GPS outage observation."
+            "--execute-auto for AUTO mission execution, "
+            "--execute-gps-outage for AUTO mission GPS outage observation, or "
+            "--execute-scenario for structured scenario execution."
         )
         return 0
 
@@ -1012,8 +1047,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.gps_outage_seconds <= 0:
         parser.error("--gps-outage-seconds must be greater than 0.")
 
+    scenario_definition = None
+    if args.execute_scenario:
+        try:
+            scenario_definition = load_scenario(args.scenario)
+        except ScenarioValidationError as exc:
+            print(f"Scenario validation error: {exc}")
+            return 1
+
+        print(f"Loaded scenario: {scenario_definition.requirement_id}")
+        print(f"Mission: {scenario_definition.mission.path}")
+        print(f"Fault: {scenario_definition.fault.type}")
+        print(f"Trigger sequence: {scenario_definition.trigger.mission_sequence}")
+        print(f"Fault duration: {scenario_definition.fault.duration_seconds:g} s")
+
     connection = open_mavlink_connection(args.connection_string, args.timeout)
     print("Connected")
+
+    if args.execute_scenario:
+        if scenario_definition is None:
+            raise RuntimeError("Scenario execution requested without loaded scenario.")
+
+        result = execute_scenario(
+            connection,
+            scenario_definition,
+            takeoff_staging_altitude_m=args.altitude,
+            timeout_seconds=args.timeout,
+            progress_callback=print,
+        )
+        evaluation = evaluate_req_nav_001(result, scenario_definition)
+        print("Experiment completed")
+        print()
+        print(evaluation.summary)
+        return 0 if evaluation.passed else 1
 
     if args.execute_gps_outage:
         result = execute_auto_mission_with_gps_outage(
