@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 try:
@@ -21,12 +22,16 @@ except ModuleNotFoundError:
     )
 
 
+MAV_CMD_NAV_WAYPOINT = 16
+MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
 MAV_CMD_NAV_TAKEOFF = 22
 MAV_CMD_COMPONENT_ARM_DISARM = 400
+MAV_MISSION_ACCEPTED = 0
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 MAV_MODE_FLAG_SAFETY_ARMED = 128
 TAKEOFF_REACHED_RATIO = 0.9
 DEFAULT_CONTROL_TIMEOUT_SECONDS = 30.0
+DEFAULT_AUTO_MISSION_PATH = "scenarios/basic_auto_mission.waypoints"
 
 
 class MissionTimeoutError(TimeoutError):
@@ -37,12 +42,53 @@ class UnknownFlightModeError(ValueError):
     """Raised when a requested flight mode is not available in the mode mapping."""
 
 
+class MissionFileError(ValueError):
+    """Raised when a QGC WPL mission file is malformed."""
+
+
+class MissionUploadError(RuntimeError):
+    """Raised when MAVLink mission upload fails or is rejected."""
+
+
+class MissionProgressError(RuntimeError):
+    """Raised when AUTO mission progress telemetry does not satisfy requirements."""
+
+
+@dataclass(frozen=True)
+class MissionItem:
+    """One parsed QGroundControl WPL 110 mission item."""
+
+    sequence: int
+    current: int
+    frame: int
+    command: int
+    param1: float
+    param2: float
+    param3: float
+    param4: float
+    x: float
+    y: float
+    z: float
+    autocontinue: int
+
+
 @dataclass(frozen=True)
 class BasicFlightResult:
     """Minimal result from the bounded basic flight sequence."""
 
     target_altitude_m: float
     peak_or_confirmed_altitude_m: float
+    landed_and_disarmed: bool
+
+
+@dataclass(frozen=True)
+class AutoMissionResult:
+    """Minimal result from a bounded AUTO mission execution."""
+
+    mission_item_count: int
+    reached_sequences: tuple[int, ...]
+    final_sequence: int
+    completed: bool
     landed_and_disarmed: bool
 
 
@@ -115,6 +161,299 @@ def _recv_match_or_timeout(
         raise MissionTimeoutError(timeout_message)
 
     return message
+
+
+def _message_type(message: Any) -> Optional[str]:
+    """Return the MAVLink message type when available."""
+    get_type = getattr(message, "get_type", None)
+    if callable(get_type):
+        return str(get_type())
+
+    message_type = getattr(message, "message_type", None)
+    return str(message_type) if message_type is not None else None
+
+
+def _message_sequence(message: Any) -> int:
+    """Return a mission sequence number from a MAVLink message."""
+    sequence = getattr(message, "seq", None)
+    if sequence is None:
+        raise RuntimeError("MAVLink mission message missing seq.")
+
+    return int(sequence)
+
+
+def _parse_qgc_wpl_mission(mission_path: str | Path) -> list[MissionItem]:
+    """Parse a QGroundControl WPL 110 mission file."""
+    path = Path(mission_path)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise MissionFileError(f"Could not read mission file {path}: {exc}") from exc
+
+    if not lines or lines[0].strip() != "QGC WPL 110":
+        raise MissionFileError("Mission file must start with QGC WPL 110 header.")
+
+    items: list[MissionItem] = []
+    for line_number, raw_line in enumerate(lines[1:], start=2):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        fields = line.split()
+        if len(fields) != 12:
+            raise MissionFileError(
+                f"Malformed mission item on line {line_number}: expected 12 fields."
+            )
+
+        try:
+            item = MissionItem(
+                sequence=int(fields[0]),
+                current=int(fields[1]),
+                frame=int(fields[2]),
+                command=int(fields[3]),
+                param1=float(fields[4]),
+                param2=float(fields[5]),
+                param3=float(fields[6]),
+                param4=float(fields[7]),
+                x=float(fields[8]),
+                y=float(fields[9]),
+                z=float(fields[10]),
+                autocontinue=int(fields[11]),
+            )
+        except ValueError as exc:
+            raise MissionFileError(
+                f"Malformed numeric value in mission item on line {line_number}."
+            ) from exc
+
+        if item.sequence != len(items):
+            raise MissionFileError(
+                f"Mission item sequence {item.sequence} on line {line_number} "
+                f"does not match expected sequence {len(items)}."
+            )
+
+        items.append(item)
+
+    if not items:
+        raise MissionFileError("Mission file does not contain any mission items.")
+
+    return items
+
+
+def _send_requested_mission_item(connection: Any, item: MissionItem, use_int: bool) -> None:
+    """Send one mission item using the request type selected by the vehicle."""
+    mav = _mav_sender(connection)
+    if use_int:
+        mav.mission_item_int_send(
+            _target_system(connection),
+            _target_component(connection),
+            item.sequence,
+            item.frame,
+            item.command,
+            item.current,
+            item.autocontinue,
+            item.param1,
+            item.param2,
+            item.param3,
+            item.param4,
+            int(round(item.x * 10000000)),
+            int(round(item.y * 10000000)),
+            item.z,
+        )
+        return
+
+    mav.mission_item_send(
+        _target_system(connection),
+        _target_component(connection),
+        item.sequence,
+        item.frame,
+        item.command,
+        item.current,
+        item.autocontinue,
+        item.param1,
+        item.param2,
+        item.param3,
+        item.param4,
+        item.x,
+        item.y,
+        item.z,
+    )
+
+
+def upload_mission(
+    connection: Any,
+    mission_path: str | Path,
+    timeout_seconds: float = DEFAULT_CONTROL_TIMEOUT_SECONDS,
+) -> int:
+    """Upload a QGC WPL 110 mission and verify MAVLink acknowledgements."""
+    mission_items = _parse_qgc_wpl_mission(mission_path)
+
+    mav = _mav_sender(connection)
+    target_system = _target_system(connection)
+    target_component = _target_component(connection)
+
+    # ---------------------------------------------------------
+    # Phase 1: clear the existing mission and verify completion.
+    # ---------------------------------------------------------
+    clear_timeout_message = (
+        f"Mission clear did not complete within {timeout_seconds:g} seconds."
+    )
+    clear_deadline = _deadline(timeout_seconds)
+
+    mav.mission_clear_all_send(target_system, target_component)
+
+    clear_ack = connection.recv_match(
+        type="MISSION_ACK",
+        blocking=True,
+        timeout=_remaining_seconds(clear_deadline, clear_timeout_message),
+    )
+
+    if clear_ack is None:
+        raise MissionTimeoutError(clear_timeout_message)
+
+    clear_result = int(getattr(clear_ack, "type", -1))
+    if clear_result != MAV_MISSION_ACCEPTED:
+        raise MissionUploadError(
+            f"Mission clear was rejected with MISSION_ACK type {clear_result}."
+        )
+
+    # ---------------------------------------------------------
+    # Phase 2: begin a new mission upload transaction.
+    # ---------------------------------------------------------
+    upload_timeout_message = (
+        f"Mission upload did not complete within {timeout_seconds:g} seconds."
+    )
+    upload_deadline = _deadline(timeout_seconds)
+
+    mav.mission_count_send(
+        target_system,
+        target_component,
+        len(mission_items),
+    )
+
+    expected_sequence = 0
+
+    while True:
+        message = connection.recv_match(
+            type=["MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"],
+            blocking=True,
+            timeout=_remaining_seconds(upload_deadline, upload_timeout_message),
+        )
+
+        if message is None:
+            raise MissionTimeoutError(upload_timeout_message)
+
+        message_type = _message_type(message)
+
+        if message_type == "MISSION_ACK":
+            # MAVLink MISSION_ACK status field is named "type", not "result".
+            ack_type = int(getattr(message, "type", -1))
+
+            if ack_type != MAV_MISSION_ACCEPTED:
+                raise MissionUploadError(
+                    f"Mission upload was rejected with MISSION_ACK type {ack_type}."
+                )
+
+            if expected_sequence != len(mission_items):
+                raise MissionUploadError(
+                    "Mission upload was acknowledged before all mission items "
+                    "were requested."
+                )
+
+            return len(mission_items)
+
+        if message_type not in {"MISSION_REQUEST_INT", "MISSION_REQUEST"}:
+            raise MissionUploadError(
+                f"Unexpected MAVLink message during mission upload: {message_type}."
+            )
+
+        requested_sequence = _message_sequence(message)
+
+        if requested_sequence != expected_sequence:
+            raise MissionUploadError(
+                f"Unexpected mission request sequence {requested_sequence}; "
+                f"expected {expected_sequence}."
+            )
+
+        _send_requested_mission_item(
+            connection,
+            mission_items[requested_sequence],
+            use_int=message_type == "MISSION_REQUEST_INT",
+        )
+
+        expected_sequence += 1
+
+
+def _wait_for_auto_mission_progress(
+    connection: Any,
+    mission_item_count: int,
+    timeout_seconds: float,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> tuple[int, ...]:
+    """Verify AUTO mission progress from mission telemetry."""
+    if mission_item_count <= 1:
+        raise MissionProgressError("AUTO mission requires more than one mission item.")
+
+    final_sequence = mission_item_count - 1
+    timeout_message = (
+        f"AUTO mission did not progress to final mission item {final_sequence} "
+        f"within {timeout_seconds:g} seconds."
+    )
+    deadline = _deadline(timeout_seconds)
+    reached_sequences: list[int] = []
+    announced_current_sequences: set[int] = set()
+    advanced_beyond_takeoff = False
+    waypoint_reached = False
+    final_progress_seen = False
+
+    while not final_progress_seen:
+        message = connection.recv_match(
+            type=["MISSION_CURRENT", "MISSION_ITEM_REACHED"],
+            blocking=True,
+            timeout=_remaining_seconds(deadline, timeout_message),
+        )
+        if message is None:
+            raise MissionTimeoutError(timeout_message)
+
+        sequence = _message_sequence(message)
+        message_type = _message_type(message)
+
+        if sequence > 1:
+            advanced_beyond_takeoff = True
+
+        if message_type == "MISSION_CURRENT":
+            if sequence not in announced_current_sequences:
+                announced_current_sequences.add(sequence)
+                if progress_callback is not None:
+                    progress_callback(
+                        "RTL" if sequence == final_sequence else f"Mission item {sequence}"
+                    )
+            if sequence == final_sequence:
+                final_progress_seen = True
+            continue
+
+        if message_type == "MISSION_ITEM_REACHED":
+            if sequence not in reached_sequences:
+                reached_sequences.append(sequence)
+                if progress_callback is not None:
+                    progress_callback(
+                        "RTL" if sequence == final_sequence else f"Mission item {sequence} reached"
+                    )
+            if 2 <= sequence < final_sequence:
+                waypoint_reached = True
+            if sequence == final_sequence:
+                final_progress_seen = True
+            continue
+
+        raise MissionProgressError(
+            f"Unexpected MAVLink message during AUTO mission progress: {message_type}."
+        )
+
+    if not advanced_beyond_takeoff:
+        raise MissionProgressError("AUTO mission did not advance beyond takeoff.")
+    if not waypoint_reached:
+        raise MissionProgressError("AUTO mission did not report any waypoint reached.")
+
+    return tuple(reached_sequences)
 
 
 def _normalized_mode_mapping(connection: Any) -> Mapping[str, int]:
@@ -328,6 +667,56 @@ def run_basic_flight(
     )
 
 
+def execute_auto_mission(
+    connection: Any,
+    mission_path: str | Path,
+    takeoff_staging_altitude_m: float = 3.0,
+    timeout_seconds: float = DEFAULT_CONTROL_TIMEOUT_SECONDS,
+    *,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> AutoMissionResult:
+    """Upload and execute a bounded AUTO mission with telemetry verification."""
+    mission_item_count = upload_mission(connection, mission_path, timeout_seconds)
+    if progress_callback is not None:
+        progress_callback(f"Mission uploaded: {mission_item_count} items")
+
+    set_mode(connection, "GUIDED", timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Mode GUIDED confirmed")
+
+    arm_vehicle(connection, timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Armed confirmed")
+
+    takeoff(connection, takeoff_staging_altitude_m, timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Staging altitude reached")
+
+    set_mode(connection, "AUTO", timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Mode AUTO confirmed")
+
+    reached_sequences = _wait_for_auto_mission_progress(
+        connection,
+        mission_item_count,
+        timeout_seconds,
+        progress_callback,
+    )
+
+    landed_and_disarmed = wait_until_disarmed(connection, timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Disarmed confirmed")
+
+    completed = landed_and_disarmed
+    return AutoMissionResult(
+        mission_item_count=mission_item_count,
+        reached_sequences=reached_sequences,
+        final_sequence=mission_item_count - 1,
+        completed=completed,
+        landed_and_disarmed=landed_and_disarmed,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Create the command-line parser."""
     parser = argparse.ArgumentParser(
@@ -342,13 +731,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Actually send state-changing MAVLink commands.",
+        help="Actually send the bounded basic-flight state-changing MAVLink commands.",
+    )
+    parser.add_argument(
+        "--execute-auto",
+        action="store_true",
+        help="Actually upload and execute the bounded AUTO mission.",
+    )
+    parser.add_argument(
+        "--mission",
+        default=DEFAULT_AUTO_MISSION_PATH,
+        help=f"QGC WPL 110 mission path. Defaults to {DEFAULT_AUTO_MISSION_PATH}.",
     )
     parser.add_argument(
         "--altitude",
         type=float,
         default=3.0,
-        help="Takeoff target altitude in meters. Defaults to 3.",
+        help="Basic-flight target altitude, or AUTO staging altitude, in meters. Defaults to 3.",
     )
     parser.add_argument(
         "--timeout",
@@ -364,8 +763,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    if not args.execute:
-        print("No commands sent. Re-run with --execute to run the bounded basic flight.")
+    if args.execute and args.execute_auto:
+        parser.error("--execute and --execute-auto are mutually exclusive.")
+
+    if not args.execute and not args.execute_auto:
+        print(
+            "No commands sent. Re-run with --execute for basic flight or "
+            "--execute-auto for AUTO mission execution."
+        )
         return 0
 
     if args.altitude <= 0:
@@ -373,6 +778,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     connection = open_mavlink_connection(args.connection_string, args.timeout)
     print("Connected")
+
+    if args.execute_auto:
+        result = execute_auto_mission(
+            connection,
+            args.mission,
+            takeoff_staging_altitude_m=args.altitude,
+            timeout_seconds=args.timeout,
+            progress_callback=print,
+        )
+        if result.completed and result.landed_and_disarmed:
+            print("AUTO mission completed successfully")
+        return 0
+
     result = run_basic_flight(
         connection,
         target_altitude_m=args.altitude,
