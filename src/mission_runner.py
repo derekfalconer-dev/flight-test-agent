@@ -28,6 +28,11 @@ try:
 except ModuleNotFoundError:
     from fault_injection import GpsOutageResult, inject_gps_outage  # type: ignore[no-redef]
 
+try:
+    from src.metrics import evaluate_req_nav_001
+except ModuleNotFoundError:
+    from metrics import evaluate_req_nav_001  # type: ignore[no-redef]
+
 
 MAV_CMD_NAV_WAYPOINT = 16
 MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
@@ -105,6 +110,7 @@ class AutoMissionGpsOutageResult:
 
     mission_item_count: int
     outage_result: GpsOutageResult
+    outage_trigger_sequence: int
     mode_after_recovery: Optional[str]
     remained_armed_during_outage: Optional[bool]
     mission_progress_after_recovery: tuple[int, ...]
@@ -923,6 +929,7 @@ def execute_auto_mission_with_gps_outage(
     return AutoMissionGpsOutageResult(
         mission_item_count=mission_item_count,
         outage_result=outage_result,
+        outage_trigger_sequence=trigger_sequence,
         mode_after_recovery=mode_after_recovery,
         remained_armed_during_outage=remained_armed,
         mission_progress_after_recovery=mission_progress_after_recovery,
@@ -1009,7 +1016,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("Connected")
 
     if args.execute_gps_outage:
-        execute_auto_mission_with_gps_outage(
+        result = execute_auto_mission_with_gps_outage(
             connection,
             args.mission,
             outage_duration_seconds=args.gps_outage_seconds,
@@ -1017,8 +1024,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             timeout_seconds=args.timeout,
             progress_callback=print,
         )
+        evaluation = evaluate_req_nav_001(result)
         print("Experiment completed")
-        return 0
+        print()
+        print(evaluation.summary)
+        return 0 if evaluation.passed else 1
 
     if args.execute_auto:
         result = execute_auto_mission(
