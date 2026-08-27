@@ -429,6 +429,259 @@ class AutoMissionTests(unittest.TestCase):
         self.assertTrue(result.completed)
         self.assertTrue(result.landed_and_disarmed)
 
+    def test_auto_gps_outage_flow_waits_for_mission_sequence_trigger_before_injecting_failure(self):
+        operations = []
+        outage_result = mission_runner.GpsOutageResult(
+            requested_duration_seconds=5.0,
+            original_fix_type_parameter=6.0,
+            injected_fix_type_parameter=1.0,
+            restored_fix_type_parameter=6.0,
+            observed_loss_fix_type=2,
+            observed_loss_satellites=0,
+            recovered_fix_type=3,
+            recovered_satellites=8,
+            gps_restored=True,
+            actual_outage_duration_seconds=5.0,
+        )
+        originals = (
+            mission_runner.upload_mission,
+            mission_runner.set_mode,
+            mission_runner.arm_vehicle,
+            mission_runner.takeoff,
+            mission_runner._wait_until_mission_sequence,
+            mission_runner.inject_gps_outage,
+            mission_runner._observe_recovery_heartbeat,
+            mission_runner._observe_mission_progress_after_recovery,
+            mission_runner.wait_until_disarmed,
+        )
+
+        def fake_upload_mission(connection, mission_path, timeout_seconds=30.0):
+            operations.append(("upload_mission", mission_path, timeout_seconds))
+            return 6
+
+        def fake_set_mode(connection, mode_name, timeout_seconds=30.0):
+            operations.append(("set_mode", mode_name, timeout_seconds))
+
+        def fake_arm_vehicle(connection, timeout_seconds=30.0):
+            operations.append(("arm_vehicle", timeout_seconds))
+
+        def fake_takeoff(connection, target_altitude_m, timeout_seconds=30.0):
+            operations.append(("takeoff", target_altitude_m, timeout_seconds))
+            return target_altitude_m
+
+        def fake_wait_until_mission_sequence(
+            connection,
+            trigger_sequence,
+            timeout_seconds,
+            progress_callback=None,
+        ):
+            operations.append(("wait_until_mission_sequence", trigger_sequence, timeout_seconds))
+            return 2
+
+        def fake_inject_gps_outage(
+            connection,
+            duration_seconds=5.0,
+            timeout_seconds=30.0,
+            progress_callback=None,
+        ):
+            operations.append(("inject_gps_outage", duration_seconds, timeout_seconds))
+            return outage_result
+
+        def fake_observe_recovery_heartbeat(connection, timeout_seconds):
+            operations.append(("observe_recovery_heartbeat", timeout_seconds))
+            return "AUTO", True
+
+        def fake_observe_progress(
+            connection,
+            previous_sequence,
+            final_sequence,
+            timeout_seconds,
+            progress_callback=None,
+        ):
+            operations.append(
+                ("observe_mission_progress_after_recovery", previous_sequence, final_sequence)
+            )
+            return (3, 4, 5)
+
+        def fake_wait_until_disarmed(connection, timeout_seconds=30.0):
+            operations.append(("wait_until_disarmed", timeout_seconds))
+            return True
+
+        try:
+            mission_runner.upload_mission = fake_upload_mission
+            mission_runner.set_mode = fake_set_mode
+            mission_runner.arm_vehicle = fake_arm_vehicle
+            mission_runner.takeoff = fake_takeoff
+            mission_runner._wait_until_mission_sequence = fake_wait_until_mission_sequence
+            mission_runner.inject_gps_outage = fake_inject_gps_outage
+            mission_runner._observe_recovery_heartbeat = fake_observe_recovery_heartbeat
+            mission_runner._observe_mission_progress_after_recovery = fake_observe_progress
+            mission_runner.wait_until_disarmed = fake_wait_until_disarmed
+
+            result = mission_runner.execute_auto_mission_with_gps_outage(
+                object(),
+                "mission.waypoints",
+                outage_duration_seconds=5.0,
+                takeoff_staging_altitude_m=3.0,
+                timeout_seconds=4.0,
+            )
+        finally:
+            (
+                mission_runner.upload_mission,
+                mission_runner.set_mode,
+                mission_runner.arm_vehicle,
+                mission_runner.takeoff,
+                mission_runner._wait_until_mission_sequence,
+                mission_runner.inject_gps_outage,
+                mission_runner._observe_recovery_heartbeat,
+                mission_runner._observe_mission_progress_after_recovery,
+                mission_runner.wait_until_disarmed,
+            ) = originals
+
+        self.assertLess(
+            operations.index(("wait_until_mission_sequence", 2, 4.0)),
+            operations.index(("inject_gps_outage", 5.0, 4.0)),
+        )
+        self.assertEqual(result.mission_item_count, 6)
+        self.assertEqual(result.mode_after_recovery, "AUTO")
+        self.assertTrue(result.remained_armed_during_outage)
+        self.assertEqual(result.mission_progress_after_recovery, (3, 4, 5))
+        self.assertEqual(result.final_sequence_observed, 5)
+        self.assertTrue(result.eventually_disarmed)
+
+    def test_no_gps_injection_occurs_before_mission_trigger(self):
+        originals = (
+            mission_runner.upload_mission,
+            mission_runner.set_mode,
+            mission_runner.arm_vehicle,
+            mission_runner.takeoff,
+            mission_runner._wait_until_mission_sequence,
+            mission_runner.inject_gps_outage,
+        )
+
+        def fake_upload_mission(connection, mission_path, timeout_seconds=30.0):
+            return 6
+
+        def fake_set_mode(connection, mode_name, timeout_seconds=30.0):
+            return None
+
+        def fake_arm_vehicle(connection, timeout_seconds=30.0):
+            return None
+
+        def fake_takeoff(connection, target_altitude_m, timeout_seconds=30.0):
+            return target_altitude_m
+
+        def fake_wait_until_mission_sequence(*args, **kwargs):
+            raise mission_runner.MissionTimeoutError("trigger not reached")
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("inject_gps_outage should not be called before trigger")
+
+        try:
+            mission_runner.upload_mission = fake_upload_mission
+            mission_runner.set_mode = fake_set_mode
+            mission_runner.arm_vehicle = fake_arm_vehicle
+            mission_runner.takeoff = fake_takeoff
+            mission_runner._wait_until_mission_sequence = fake_wait_until_mission_sequence
+            mission_runner.inject_gps_outage = fail_if_called
+
+            with self.assertRaisesRegex(mission_runner.MissionTimeoutError, "trigger"):
+                mission_runner.execute_auto_mission_with_gps_outage(
+                    object(),
+                    "mission.waypoints",
+                    timeout_seconds=1.0,
+                )
+        finally:
+            (
+                mission_runner.upload_mission,
+                mission_runner.set_mode,
+                mission_runner.arm_vehicle,
+                mission_runner.takeoff,
+                mission_runner._wait_until_mission_sequence,
+                mission_runner.inject_gps_outage,
+            ) = originals
+
+    def test_existing_plain_auto_mission_flow_remains_unchanged_by_gps_outage_support(self):
+        operations = []
+        originals = (
+            mission_runner.upload_mission,
+            mission_runner.set_mode,
+            mission_runner.arm_vehicle,
+            mission_runner.takeoff,
+            mission_runner._wait_for_auto_mission_progress,
+            mission_runner.wait_until_disarmed,
+            mission_runner.inject_gps_outage,
+        )
+
+        def fake_upload_mission(connection, mission_path, timeout_seconds=30.0):
+            operations.append(("upload_mission", mission_path, timeout_seconds))
+            return 6
+
+        def fake_set_mode(connection, mode_name, timeout_seconds=30.0):
+            operations.append(("set_mode", mode_name, timeout_seconds))
+
+        def fake_arm_vehicle(connection, timeout_seconds=30.0):
+            operations.append(("arm_vehicle", timeout_seconds))
+
+        def fake_takeoff(connection, target_altitude_m, timeout_seconds=30.0):
+            operations.append(("takeoff", target_altitude_m, timeout_seconds))
+            return target_altitude_m
+
+        def fake_wait_for_progress(
+            connection,
+            mission_item_count,
+            timeout_seconds,
+            progress_callback=None,
+        ):
+            operations.append(("wait_for_progress", mission_item_count, timeout_seconds))
+            return (2, 3, 4)
+
+        def fake_wait_until_disarmed(connection, timeout_seconds=30.0):
+            operations.append(("wait_until_disarmed", timeout_seconds))
+            return True
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("plain AUTO mission must not inject GPS outage")
+
+        try:
+            mission_runner.upload_mission = fake_upload_mission
+            mission_runner.set_mode = fake_set_mode
+            mission_runner.arm_vehicle = fake_arm_vehicle
+            mission_runner.takeoff = fake_takeoff
+            mission_runner._wait_for_auto_mission_progress = fake_wait_for_progress
+            mission_runner.wait_until_disarmed = fake_wait_until_disarmed
+            mission_runner.inject_gps_outage = fail_if_called
+
+            mission_runner.execute_auto_mission(
+                object(),
+                "mission.waypoints",
+                takeoff_staging_altitude_m=3.0,
+                timeout_seconds=4.0,
+            )
+        finally:
+            (
+                mission_runner.upload_mission,
+                mission_runner.set_mode,
+                mission_runner.arm_vehicle,
+                mission_runner.takeoff,
+                mission_runner._wait_for_auto_mission_progress,
+                mission_runner.wait_until_disarmed,
+                mission_runner.inject_gps_outage,
+            ) = originals
+
+        self.assertEqual(
+            operations,
+            [
+                ("upload_mission", "mission.waypoints", 4.0),
+                ("set_mode", "GUIDED", 4.0),
+                ("arm_vehicle", 4.0),
+                ("takeoff", 3.0, 4.0),
+                ("set_mode", "AUTO", 4.0),
+                ("wait_for_progress", 6, 4.0),
+                ("wait_until_disarmed", 4.0),
+            ],
+        )
+
     def test_no_execution_occurs_without_explicit_cli_execution_flag(self):
         original_open = mission_runner.open_mavlink_connection
 

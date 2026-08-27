@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+DEFAULT_MISSION_COMPLETION_TIMEOUT_SECONDS = 60.0
+
 try:
     from src.connect import (
         DEFAULT_CONNECTION_STRING,
@@ -20,6 +22,11 @@ except ModuleNotFoundError:
         DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
         open_mavlink_connection,
     )
+
+try:
+    from src.fault_injection import GpsOutageResult, inject_gps_outage
+except ModuleNotFoundError:
+    from fault_injection import GpsOutageResult, inject_gps_outage  # type: ignore[no-redef]
 
 
 MAV_CMD_NAV_WAYPOINT = 16
@@ -90,6 +97,19 @@ class AutoMissionResult:
     final_sequence: int
     completed: bool
     landed_and_disarmed: bool
+
+
+@dataclass(frozen=True)
+class AutoMissionGpsOutageResult:
+    """Minimal observation result from an AUTO mission with controlled GPS outage."""
+
+    mission_item_count: int
+    outage_result: GpsOutageResult
+    mode_after_recovery: Optional[str]
+    remained_armed_during_outage: Optional[bool]
+    mission_progress_after_recovery: tuple[int, ...]
+    final_sequence_observed: int
+    eventually_disarmed: bool
 
 
 def _deadline(timeout_seconds: float) -> float:
@@ -482,6 +502,20 @@ def _resolve_mode_id(connection: Any, mode_name: str) -> tuple[str, int]:
     return normalized_mode_name, mapping[normalized_mode_name]
 
 
+def _mode_name_from_custom_mode(connection: Any, custom_mode: int) -> Optional[str]:
+    """Return a mode name from the connection mapping when available."""
+    try:
+        mapping = _normalized_mode_mapping(connection)
+    except RuntimeError:
+        return None
+
+    for mode_name, mode_id in mapping.items():
+        if mode_id == custom_mode:
+            return mode_name
+
+    return None
+
+
 def _heartbeat_custom_mode(heartbeat: Any) -> int:
     """Return the custom_mode field from a HEARTBEAT message."""
     return _required_int_attribute(heartbeat, "custom_mode", "HEARTBEAT")
@@ -717,6 +751,186 @@ def execute_auto_mission(
     )
 
 
+def _wait_until_mission_sequence(
+    connection: Any,
+    trigger_sequence: int,
+    timeout_seconds: float,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Wait until mission telemetry reaches or passes the requested sequence."""
+    if trigger_sequence < 0:
+        raise ValueError("trigger_sequence must be greater than or equal to 0.")
+
+    timeout_message = (
+        f"AUTO mission did not reach sequence {trigger_sequence} within "
+        f"{timeout_seconds:g} seconds."
+    )
+    deadline = _deadline(timeout_seconds)
+
+    while True:
+        message = connection.recv_match(
+            type=["MISSION_CURRENT", "MISSION_ITEM_REACHED"],
+            blocking=True,
+            timeout=_remaining_seconds(deadline, timeout_message),
+        )
+        if message is None:
+            raise MissionTimeoutError(timeout_message)
+
+        sequence = _message_sequence(message)
+        if sequence >= trigger_sequence:
+            if progress_callback is not None:
+                progress_callback(f"Mission advanced to sequence {sequence}")
+            return sequence
+
+
+def _observe_recovery_heartbeat(
+    connection: Any,
+    timeout_seconds: float,
+) -> tuple[Optional[str], Optional[bool]]:
+    """Observe mode and armed state after GPS recovery when HEARTBEAT is available."""
+    message = connection.recv_match(
+        type="HEARTBEAT",
+        blocking=True,
+        timeout=timeout_seconds,
+    )
+    if message is None:
+        return None, None
+
+    base_mode = getattr(message, "base_mode", None)
+    armed = bool(int(base_mode) & MAV_MODE_FLAG_SAFETY_ARMED) if base_mode is not None else None
+
+    custom_mode = getattr(message, "custom_mode", None)
+    mode = (
+        _mode_name_from_custom_mode(connection, int(custom_mode))
+        if custom_mode is not None
+        else None
+    )
+
+    return mode, armed
+
+
+def _observe_mission_progress_after_recovery(
+    connection: Any,
+    previous_sequence: int,
+    final_sequence: int,
+    timeout_seconds: float,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> tuple[int, ...]:
+    """Observe bounded mission progress after GPS recovery."""
+    timeout_message = (
+        f"AUTO mission progress after GPS recovery was not observed within "
+        f"{timeout_seconds:g} seconds."
+    )
+    deadline = _deadline(timeout_seconds)
+    observed_sequences: list[int] = []
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return tuple(observed_sequences)
+
+        message = connection.recv_match(
+            type=["MISSION_CURRENT", "MISSION_ITEM_REACHED"],
+            blocking=True,
+            timeout=remaining,
+        )
+        if message is None:
+            return tuple(observed_sequences)
+
+        sequence = _message_sequence(message)
+        if sequence > previous_sequence and sequence not in observed_sequences:
+            observed_sequences.append(sequence)
+            if progress_callback is not None:
+                progress_callback(f"Post-recovery mission sequence {sequence}")
+
+        if sequence >= final_sequence:
+            return tuple(observed_sequences)
+
+
+def execute_auto_mission_with_gps_outage(
+    connection: Any,
+    mission_path: str | Path,
+    outage_duration_seconds: float = 5.0,
+    takeoff_staging_altitude_m: float = 3.0,
+    timeout_seconds: float = DEFAULT_CONTROL_TIMEOUT_SECONDS,
+    *,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> AutoMissionGpsOutageResult:
+    """Run an AUTO mission and inject a controlled SITL GPS outage at sequence 2."""
+    mission_item_count = upload_mission(connection, mission_path, timeout_seconds)
+    if progress_callback is not None:
+        progress_callback(f"Mission uploaded: {mission_item_count} items")
+
+    set_mode(connection, "GUIDED", timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Mode GUIDED confirmed")
+
+    arm_vehicle(connection, timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Armed confirmed")
+
+    takeoff(connection, takeoff_staging_altitude_m, timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Staging altitude reached")
+
+    set_mode(connection, "AUTO", timeout_seconds)
+    if progress_callback is not None:
+        progress_callback("Mode AUTO confirmed")
+
+    trigger_sequence = _wait_until_mission_sequence(
+        connection,
+        2,
+        timeout_seconds,
+        progress_callback,
+    )
+
+    outage_result = inject_gps_outage(
+        connection,
+        outage_duration_seconds,
+        timeout_seconds,
+        progress_callback=progress_callback,
+    )
+
+    if progress_callback is not None:
+        progress_callback("Observing mission after recovery")
+
+    mode_after_recovery, remained_armed = _observe_recovery_heartbeat(
+        connection,
+        timeout_seconds,
+    )
+
+    final_sequence = mission_item_count - 1
+    mission_progress_after_recovery = _observe_mission_progress_after_recovery(
+        connection,
+        trigger_sequence,
+        final_sequence,
+        timeout_seconds,
+        progress_callback,
+    )
+
+    eventually_disarmed = wait_until_disarmed(
+        connection,
+        timeout_seconds=DEFAULT_MISSION_COMPLETION_TIMEOUT_SECONDS,
+    )
+    if progress_callback is not None:
+        progress_callback("Disarmed confirmed")
+
+    final_sequence_observed = max(
+        (trigger_sequence, *mission_progress_after_recovery),
+        default=trigger_sequence,
+    )
+
+    return AutoMissionGpsOutageResult(
+        mission_item_count=mission_item_count,
+        outage_result=outage_result,
+        mode_after_recovery=mode_after_recovery,
+        remained_armed_during_outage=remained_armed,
+        mission_progress_after_recovery=mission_progress_after_recovery,
+        final_sequence_observed=final_sequence_observed,
+        eventually_disarmed=eventually_disarmed,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Create the command-line parser."""
     parser = argparse.ArgumentParser(
@@ -739,6 +953,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Actually upload and execute the bounded AUTO mission.",
     )
     parser.add_argument(
+        "--execute-gps-outage",
+        action="store_true",
+        help="Actually execute the bounded AUTO mission with controlled SITL GPS outage.",
+    )
+    parser.add_argument(
         "--mission",
         default=DEFAULT_AUTO_MISSION_PATH,
         help=f"QGC WPL 110 mission path. Defaults to {DEFAULT_AUTO_MISSION_PATH}.",
@@ -748,6 +967,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=3.0,
         help="Basic-flight target altitude, or AUTO staging altitude, in meters. Defaults to 3.",
+    )
+    parser.add_argument(
+        "--gps-outage-seconds",
+        type=float,
+        default=5.0,
+        help="Controlled SITL GPS outage duration in seconds. Defaults to 5.",
     )
     parser.add_argument(
         "--timeout",
@@ -763,21 +988,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    if args.execute and args.execute_auto:
-        parser.error("--execute and --execute-auto are mutually exclusive.")
+    execution_flags = [args.execute, args.execute_auto, args.execute_gps_outage]
+    if sum(1 for enabled in execution_flags if enabled) > 1:
+        parser.error("--execute, --execute-auto, and --execute-gps-outage are mutually exclusive.")
 
-    if not args.execute and not args.execute_auto:
+    if not any(execution_flags):
         print(
-            "No commands sent. Re-run with --execute for basic flight or "
-            "--execute-auto for AUTO mission execution."
+            "No commands sent. Re-run with --execute for basic flight, "
+            "--execute-auto for AUTO mission execution, or "
+            "--execute-gps-outage for AUTO mission GPS outage observation."
         )
         return 0
 
     if args.altitude <= 0:
         parser.error("--altitude must be greater than 0.")
+    if args.gps_outage_seconds <= 0:
+        parser.error("--gps-outage-seconds must be greater than 0.")
 
     connection = open_mavlink_connection(args.connection_string, args.timeout)
     print("Connected")
+
+    if args.execute_gps_outage:
+        execute_auto_mission_with_gps_outage(
+            connection,
+            args.mission,
+            outage_duration_seconds=args.gps_outage_seconds,
+            takeoff_staging_altitude_m=args.altitude,
+            timeout_seconds=args.timeout,
+            progress_callback=print,
+        )
+        print("Experiment completed")
+        return 0
 
     if args.execute_auto:
         result = execute_auto_mission(
