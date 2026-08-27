@@ -36,6 +36,34 @@ def _load_mavutil() -> Any:
     return mavutil
 
 
+def _wait_for_heartbeat(connection: Any, connection_string: str, timeout_seconds: float) -> Any:
+    """Wait for one MAVLink heartbeat or raise a clear timeout error."""
+    heartbeat = connection.wait_heartbeat(timeout=timeout_seconds)
+    if heartbeat is None:
+        raise HeartbeatTimeoutError(
+            f"No MAVLink heartbeat received from {connection_string!r} "
+            f"within {timeout_seconds:g} seconds."
+        )
+
+    return heartbeat
+
+
+def open_mavlink_connection(
+    connection_string: str = DEFAULT_CONNECTION_STRING,
+    timeout_seconds: float = DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+    *,
+    mavutil_module: Optional[Any] = None,
+) -> Any:
+    """Open a MAVLink connection and verify that a heartbeat is available.
+
+    This is read-only: it only opens the connection and waits for one heartbeat.
+    """
+    mavutil = mavutil_module if mavutil_module is not None else _load_mavutil()
+    connection = mavutil.mavlink_connection(connection_string)
+    _wait_for_heartbeat(connection, connection_string, timeout_seconds)
+    return connection
+
+
 def _message_source_id(message: Any, method_name: str) -> Optional[int]:
     """Return a MAVLink message source identifier when available."""
     method = getattr(message, method_name, None)
@@ -60,13 +88,7 @@ def connect_to_mavlink(
     """
     mavutil = mavutil_module if mavutil_module is not None else _load_mavutil()
     connection = mavutil.mavlink_connection(connection_string)
-
-    heartbeat = connection.wait_heartbeat(timeout=timeout_seconds)
-    if heartbeat is None:
-        raise HeartbeatTimeoutError(
-            f"No MAVLink heartbeat received from {connection_string!r} "
-            f"within {timeout_seconds:g} seconds."
-        )
+    heartbeat = _wait_for_heartbeat(connection, connection_string, timeout_seconds)
 
     target_system = getattr(connection, "target_system", None)
     target_component = getattr(connection, "target_component", None)
