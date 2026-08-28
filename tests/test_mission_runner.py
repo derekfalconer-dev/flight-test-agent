@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import unittest
+from types import SimpleNamespace
 
 
 mission_runner = importlib.import_module("src.mission_runner")
@@ -15,6 +17,9 @@ class FakeMessage:
     def __init__(self, **attributes):
         for name, value in attributes.items():
             setattr(self, name, value)
+
+    def get_type(self):
+        return getattr(self, "message_type", None)
 
 
 class FakeMavSender:
@@ -89,11 +94,65 @@ class FakeConnection:
                 "timeout": timeout,
             }
         )
+        if isinstance(type, list):
+            for message_type in type:
+                messages = self.messages_by_type.get(message_type, [])
+                if messages:
+                    return messages.pop(0)
+            return None
+
         messages = self.messages_by_type.get(type, [])
         return messages.pop(0) if messages else None
 
 
 class MissionRunnerTests(unittest.TestCase):
+    def test_trusted_trigger_from_definition_uses_top_level_trigger_imports(self):
+        original_import = builtins.__import__
+        attempted_src_trigger_imports = []
+
+        def fail_src_trigger_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "src.triggers":
+                attempted_src_trigger_imports.append(name)
+                raise ModuleNotFoundError("No module named 'src'")
+
+            return original_import(name, globals, locals, fromlist, level)
+
+        try:
+            builtins.__import__ = fail_src_trigger_import
+
+            mission_sequence_trigger = mission_runner._trusted_trigger_from_definition(
+                SimpleNamespace(type="mission_sequence", mission_sequence=3),
+                outage_trigger_sequence=2,
+            )
+            flight_phase_trigger = mission_runner._trusted_trigger_from_definition(
+                SimpleNamespace(type="flight_phase", phase="cruise"),
+                outage_trigger_sequence=2,
+            )
+            between_waypoints_trigger = mission_runner._trusted_trigger_from_definition(
+                SimpleNamespace(
+                    type="between_waypoints",
+                    from_sequence=2,
+                    to_sequence=3,
+                    progress_fraction=0.5,
+                ),
+                outage_trigger_sequence=2,
+            )
+            waypoint_transition_trigger = mission_runner._trusted_trigger_from_definition(
+                SimpleNamespace(type="waypoint_transition", mission_sequence=4),
+                outage_trigger_sequence=2,
+            )
+        finally:
+            builtins.__import__ = original_import
+
+        self.assertEqual(attempted_src_trigger_imports, [])
+        self.assertIsInstance(mission_sequence_trigger, mission_runner.MissionSequenceTrigger)
+        self.assertIsInstance(flight_phase_trigger, mission_runner.FlightPhaseTrigger)
+        self.assertIsInstance(between_waypoints_trigger, mission_runner.BetweenWaypointsTrigger)
+        self.assertIsInstance(
+            waypoint_transition_trigger,
+            mission_runner.WaypointTransitionTrigger,
+        )
+
     def test_unknown_flight_mode_is_rejected(self):
         connection = FakeConnection(mode_mapping={"GUIDED": 4})
 
@@ -303,6 +362,176 @@ class MissionRunnerTests(unittest.TestCase):
             [call["type"] for call in connection.recv_match_calls],
             ["HEARTBEAT", "HEARTBEAT"],
         )
+
+    def test_gps_outage_uses_trigger_observation_before_injection(self):
+        operations = []
+        trigger_timeouts = []
+        originals = (
+            mission_runner.upload_mission,
+            mission_runner.set_mode,
+            mission_runner.arm_vehicle,
+            mission_runner.takeoff,
+            mission_runner.wait_for_trigger,
+            mission_runner.inject_gps_outage,
+            mission_runner._observe_recovery_heartbeat,
+            mission_runner._observe_mission_progress_after_recovery,
+            mission_runner.wait_until_disarmed,
+        )
+
+        class FakeOutage:
+            pass
+        FakeOutage.loss_observation = None
+        FakeOutage.recovery_observation = None
+        FakeOutage.duration_seconds = 5.0
+        FakeOutage.restored_fix_type_parameter = 6.0
+
+        class FakeObservation:
+            mission_sequence = 2
+
+        def fake_upload_mission(connection, mission_path, timeout_seconds=30.0):
+            operations.append("upload")
+            return 4
+
+        def fake_set_mode(connection, mode_name, timeout_seconds=30.0):
+            operations.append(f"set_mode:{mode_name}")
+
+        def fake_arm_vehicle(connection, timeout_seconds=30.0):
+            operations.append("arm")
+
+        def fake_takeoff(connection, target_altitude_m, timeout_seconds=30.0):
+            operations.append("takeoff")
+            return target_altitude_m
+
+        def fake_wait_for_trigger(*args, **kwargs):
+            operations.append("trigger")
+            trigger_timeouts.append(args[3])
+            return FakeObservation()
+
+        def fake_inject_gps_outage(*args, **kwargs):
+            operations.append("inject")
+            return FakeOutage()
+
+        def fake_observe_recovery_heartbeat(connection, timeout_seconds):
+            return "AUTO", True
+
+        def fake_observe_progress(*args, **kwargs):
+            return mission_runner.RecoveryProgressEvidence(
+                trigger_type="mission_sequence",
+                flight_phase=None,
+                trigger_altitude_m=None,
+                minimum_post_recovery_altitude_m=None,
+                maximum_post_recovery_altitude_m=None,
+                post_recovery_sequences=(3,),
+                landed_observed=True,
+                disarmed_observed=True,
+            )
+
+        def fake_wait_until_disarmed(connection, timeout_seconds=30.0):
+            return True
+
+        try:
+            mission_runner.upload_mission = fake_upload_mission
+            mission_runner.set_mode = fake_set_mode
+            mission_runner.arm_vehicle = fake_arm_vehicle
+            mission_runner.takeoff = fake_takeoff
+            mission_runner.wait_for_trigger = fake_wait_for_trigger
+            mission_runner.inject_gps_outage = fake_inject_gps_outage
+            mission_runner._observe_recovery_heartbeat = fake_observe_recovery_heartbeat
+            mission_runner._observe_mission_progress_after_recovery = fake_observe_progress
+            mission_runner.wait_until_disarmed = fake_wait_until_disarmed
+
+            result = mission_runner.execute_auto_mission_with_gps_outage(
+                object(),
+                "mission.waypoints",
+                timeout_seconds=1.0,
+            )
+        finally:
+            (
+                mission_runner.upload_mission,
+                mission_runner.set_mode,
+                mission_runner.arm_vehicle,
+                mission_runner.takeoff,
+                mission_runner.wait_for_trigger,
+                mission_runner.inject_gps_outage,
+                mission_runner._observe_recovery_heartbeat,
+                mission_runner._observe_mission_progress_after_recovery,
+                mission_runner.wait_until_disarmed,
+            ) = originals
+
+        self.assertLess(operations.index("trigger"), operations.index("inject"))
+        self.assertEqual(
+            [mission_runner.DEFAULT_TRIGGER_TIMEOUT_SECONDS],
+            trigger_timeouts,
+        )
+        self.assertEqual(2, result.outage_trigger_sequence)
+        self.assertIsNotNone(result.trigger_observation)
+        self.assertEqual((3,), result.recovery_progress_evidence.post_recovery_sequences)
+
+    def test_recovery_progress_observer_captures_altitude_landing_and_disarm(self):
+        connection = FakeConnection(
+            messages_by_type={
+                "GLOBAL_POSITION_INT": [
+                    FakeMessage(message_type="GLOBAL_POSITION_INT", relative_alt=9000),
+                    FakeMessage(message_type="GLOBAL_POSITION_INT", relative_alt=200),
+                ],
+                "HEARTBEAT": [
+                    FakeMessage(
+                        message_type="HEARTBEAT",
+                        base_mode=0,
+                    ),
+                ],
+            }
+        )
+        trigger_observation = SimpleNamespace(
+            trigger_type="flight_phase",
+            flight_phase="descent",
+            relative_altitude_m=15.0,
+        )
+
+        evidence = mission_runner._observe_mission_progress_after_recovery(
+            connection,
+            previous_sequence=5,
+            final_sequence=5,
+            timeout_seconds=0.1,
+            trigger_observation=trigger_observation,
+        )
+
+        self.assertEqual("flight_phase", evidence.trigger_type)
+        self.assertEqual("descent", evidence.flight_phase)
+        self.assertEqual(15.0, evidence.trigger_altitude_m)
+        self.assertEqual(0.2, evidence.minimum_post_recovery_altitude_m)
+        self.assertEqual(9.0, evidence.maximum_post_recovery_altitude_m)
+        self.assertTrue(evidence.landed_observed)
+        self.assertTrue(evidence.disarmed_observed)
+        self.assertEqual((), evidence.post_recovery_sequences)
+
+    def test_recovery_progress_observer_keeps_terminal_labels_out_of_sequences(self):
+        connection = FakeConnection(
+            messages_by_type={
+                "GLOBAL_POSITION_INT": [
+                    FakeMessage(message_type="GLOBAL_POSITION_INT", relative_alt=100),
+                ],
+                "HEARTBEAT": [
+                    FakeMessage(message_type="HEARTBEAT", base_mode=0),
+                ],
+            }
+        )
+
+        evidence = mission_runner._observe_mission_progress_after_recovery(
+            connection,
+            previous_sequence=5,
+            final_sequence=5,
+            timeout_seconds=0.1,
+            trigger_observation=SimpleNamespace(
+                trigger_type="flight_phase",
+                flight_phase="rtl",
+                relative_altitude_m=10.0,
+            ),
+        )
+
+        self.assertEqual(evidence.post_recovery_sequences, ())
+        self.assertTrue(evidence.landed_observed)
+        self.assertTrue(evidence.disarmed_observed)
 
     def test_run_basic_flight_executes_operations_in_required_order(self):
         operations = []

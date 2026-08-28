@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 DEFAULT_MISSION_COMPLETION_TIMEOUT_SECONDS = 60.0
+TERMINAL_LANDING_ALTITUDE_THRESHOLD_M = 0.5
 
 try:
     from src.connect import (
@@ -32,6 +34,27 @@ try:
     from src.metrics import evaluate_req_nav_001
 except ModuleNotFoundError:
     from metrics import evaluate_req_nav_001  # type: ignore[no-redef]
+
+try:
+    from src.triggers import (
+        DEFAULT_TRIGGER_TIMEOUT_SECONDS,
+        MissionSequenceTrigger,
+        FlightPhaseTrigger,
+        BetweenWaypointsTrigger,
+        WaypointTransitionTrigger,
+        TriggerObservation,
+        wait_for_trigger,
+    )
+except ModuleNotFoundError:
+    from triggers import (  # type: ignore[no-redef]
+        DEFAULT_TRIGGER_TIMEOUT_SECONDS,
+        MissionSequenceTrigger,
+        FlightPhaseTrigger,
+        BetweenWaypointsTrigger,
+        WaypointTransitionTrigger,
+        TriggerObservation,
+        wait_for_trigger,
+    )
 
 try:
     from src.scenario import (
@@ -118,12 +141,28 @@ class AutoMissionResult:
 
 
 @dataclass(frozen=True)
+class RecoveryProgressEvidence:
+    """Immutable local evidence of post-recovery operational continuation."""
+
+    trigger_type: Optional[str]
+    flight_phase: Optional[str]
+    trigger_altitude_m: Optional[float]
+    minimum_post_recovery_altitude_m: Optional[float]
+    maximum_post_recovery_altitude_m: Optional[float]
+    post_recovery_sequences: tuple[int, ...]
+    landed_observed: bool
+    disarmed_observed: bool
+
+
+@dataclass(frozen=True)
 class AutoMissionGpsOutageResult:
     """Minimal observation result from an AUTO mission with controlled GPS outage."""
 
     mission_item_count: int
     outage_result: GpsOutageResult
     outage_trigger_sequence: int
+    trigger_observation: Optional[TriggerObservation]
+    recovery_progress_evidence: RecoveryProgressEvidence
     mode_after_recovery: Optional[str]
     remained_armed_during_outage: Optional[bool]
     mission_progress_after_recovery: tuple[int, ...]
@@ -609,19 +648,10 @@ def arm_vehicle(
             return
 
 
-def takeoff(
-    connection: Any,
-    target_altitude_m: float,
-    timeout_seconds: float = DEFAULT_CONTROL_TIMEOUT_SECONDS,
-) -> float:
-    """Request takeoff and wait until relative altitude reaches 90% of target."""
+def _send_takeoff_command(connection: Any, target_altitude_m: float) -> None:
+    """Send a MAVLink takeoff command without waiting for altitude confirmation."""
     if target_altitude_m <= 0:
         raise ValueError("target_altitude_m must be greater than 0.")
-
-    timeout_message = (
-        f"Takeoff altitude {target_altitude_m:g} m was not reached within "
-        f"{timeout_seconds:g} seconds."
-    )
 
     _mav_sender(connection).command_long_send(
         _target_system(connection),
@@ -637,6 +667,17 @@ def takeoff(
         target_altitude_m,
     )
 
+
+def _wait_for_takeoff_altitude(
+    connection: Any,
+    target_altitude_m: float,
+    timeout_seconds: float,
+) -> float:
+    """Wait until relative altitude reaches 90% of target."""
+    timeout_message = (
+        f"Takeoff altitude {target_altitude_m:g} m was not reached within "
+        f"{timeout_seconds:g} seconds."
+    )
     reached_altitude_m = target_altitude_m * TAKEOFF_REACHED_RATIO
     deadline = _deadline(timeout_seconds)
     while True:
@@ -656,6 +697,16 @@ def takeoff(
         )
         if relative_altitude_m >= reached_altitude_m:
             return relative_altitude_m
+
+
+def takeoff(
+    connection: Any,
+    target_altitude_m: float,
+    timeout_seconds: float = DEFAULT_CONTROL_TIMEOUT_SECONDS,
+) -> float:
+    """Request takeoff and wait until relative altitude reaches 90% of target."""
+    _send_takeoff_command(connection, target_altitude_m)
+    return _wait_for_takeoff_altitude(connection, target_altitude_m, timeout_seconds)
 
 
 def land_vehicle(
@@ -777,29 +828,17 @@ def _wait_until_mission_sequence(
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> int:
     """Wait until mission telemetry reaches or passes the requested sequence."""
-    if trigger_sequence < 0:
-        raise ValueError("trigger_sequence must be greater than or equal to 0.")
-
-    timeout_message = (
-        f"AUTO mission did not reach sequence {trigger_sequence} within "
-        f"{timeout_seconds:g} seconds."
+    observation = wait_for_trigger(
+        connection,
+        MissionSequenceTrigger(trigger_sequence),
+        DEFAULT_AUTO_MISSION_PATH,
+        timeout_seconds,
+        progress_callback=progress_callback,
     )
-    deadline = _deadline(timeout_seconds)
+    if observation.mission_sequence is None:
+        raise MissionTimeoutError("Mission sequence trigger did not report a sequence.")
 
-    while True:
-        message = connection.recv_match(
-            type=["MISSION_CURRENT", "MISSION_ITEM_REACHED"],
-            blocking=True,
-            timeout=_remaining_seconds(deadline, timeout_message),
-        )
-        if message is None:
-            raise MissionTimeoutError(timeout_message)
-
-        sequence = _message_sequence(message)
-        if sequence >= trigger_sequence:
-            if progress_callback is not None:
-                progress_callback(f"Mission advanced to sequence {sequence}")
-            return sequence
+    return observation.mission_sequence
 
 
 def _observe_recovery_heartbeat(
@@ -828,42 +867,179 @@ def _observe_recovery_heartbeat(
     return mode, armed
 
 
+def _mission_sequence_from_trigger(trigger: Any, fallback_sequence: int) -> int:
+    """Return the mission sequence carried by a mission-sequence trigger."""
+    mission_sequence = getattr(trigger, "mission_sequence", None)
+    return fallback_sequence if mission_sequence is None else int(mission_sequence)
+
+
+def _wait_for_outage_trigger(
+    connection: Any,
+    trigger: Any,
+    mission_path: str | Path,
+    timeout_seconds: float,
+    outage_trigger_sequence: int,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> Any:
+    """Wait for an outage trigger while preserving the legacy mission-sequence seam."""
+    if isinstance(trigger, MissionSequenceTrigger):
+        observed = _wait_until_mission_sequence(
+            connection,
+            _mission_sequence_from_trigger(trigger, outage_trigger_sequence),
+            timeout_seconds,
+            progress_callback=progress_callback,
+        )
+        if hasattr(observed, "mission_sequence"):
+            return observed
+
+        return SimpleNamespace(mission_sequence=int(observed))
+
+    return wait_for_trigger(
+        connection,
+        trigger,
+        mission_path,
+        timeout_seconds,
+        progress_callback=progress_callback,
+    )
+
+
+def _relative_altitude_m(message: Any) -> Optional[float]:
+    """Return GLOBAL_POSITION_INT.relative_alt as meters when available."""
+    relative_altitude_mm = getattr(message, "relative_alt", None)
+    if relative_altitude_mm is None:
+        return None
+
+    return float(relative_altitude_mm) / 1000.0
+
+
+def _recovery_evidence_from_observations(
+    trigger_observation: Optional[TriggerObservation],
+    minimum_altitude_m: Optional[float],
+    maximum_altitude_m: Optional[float],
+    observed_sequences: Sequence[int],
+    landed_observed: bool,
+    disarmed_observed: bool,
+) -> RecoveryProgressEvidence:
+    """Build immutable recovery progress evidence from local telemetry observations."""
+    return RecoveryProgressEvidence(
+        trigger_type=(
+            trigger_observation.trigger_type
+            if trigger_observation is not None
+            else None
+        ),
+        flight_phase=(
+            trigger_observation.flight_phase
+            if trigger_observation is not None
+            else None
+        ),
+        trigger_altitude_m=(
+            trigger_observation.relative_altitude_m
+            if trigger_observation is not None
+            else None
+        ),
+        minimum_post_recovery_altitude_m=minimum_altitude_m,
+        maximum_post_recovery_altitude_m=maximum_altitude_m,
+        post_recovery_sequences=tuple(observed_sequences),
+        landed_observed=landed_observed,
+        disarmed_observed=disarmed_observed,
+    )
+
+
 def _observe_mission_progress_after_recovery(
     connection: Any,
     previous_sequence: int,
     final_sequence: int,
     timeout_seconds: float,
+    trigger_observation: Optional[TriggerObservation] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
-) -> tuple[int, ...]:
-    """Observe bounded mission progress after GPS recovery."""
-    timeout_message = (
-        f"AUTO mission progress after GPS recovery was not observed within "
-        f"{timeout_seconds:g} seconds."
-    )
+) -> RecoveryProgressEvidence:
+    """Observe bounded post-recovery mission, altitude, landing, and disarm evidence."""
     deadline = _deadline(timeout_seconds)
     observed_sequences: list[int] = []
+    minimum_altitude_m: Optional[float] = None
+    maximum_altitude_m: Optional[float] = None
+    landed_observed = False
+    disarmed_observed = False
 
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return tuple(observed_sequences)
+            return _recovery_evidence_from_observations(
+                trigger_observation,
+                minimum_altitude_m,
+                maximum_altitude_m,
+                observed_sequences,
+                landed_observed,
+                disarmed_observed,
+            )
 
         message = connection.recv_match(
-            type=["MISSION_CURRENT", "MISSION_ITEM_REACHED"],
+            type=[
+                "MISSION_CURRENT",
+                "MISSION_ITEM_REACHED",
+                "GLOBAL_POSITION_INT",
+                "HEARTBEAT",
+            ],
             blocking=True,
             timeout=remaining,
         )
         if message is None:
-            return tuple(observed_sequences)
+            return _recovery_evidence_from_observations(
+                trigger_observation,
+                minimum_altitude_m,
+                maximum_altitude_m,
+                observed_sequences,
+                landed_observed,
+                disarmed_observed,
+            )
 
-        sequence = _message_sequence(message)
-        if sequence > previous_sequence and sequence not in observed_sequences:
-            observed_sequences.append(sequence)
-            if progress_callback is not None:
-                progress_callback(f"Post-recovery mission sequence {sequence}")
+        message_type = _message_type(message)
 
-        if sequence >= final_sequence:
-            return tuple(observed_sequences)
+        if message_type in {"MISSION_CURRENT", "MISSION_ITEM_REACHED"} or hasattr(
+            message,
+            "seq",
+        ):
+            sequence = _message_sequence(message)
+            if sequence > previous_sequence and sequence not in observed_sequences:
+                observed_sequences.append(sequence)
+                if progress_callback is not None:
+                    progress_callback(f"Post-recovery mission sequence {sequence}")
+            continue
+
+        if message_type == "GLOBAL_POSITION_INT" or hasattr(message, "relative_alt"):
+            altitude_m = _relative_altitude_m(message)
+            if altitude_m is None:
+                continue
+
+            minimum_altitude_m = (
+                altitude_m
+                if minimum_altitude_m is None
+                else min(minimum_altitude_m, altitude_m)
+            )
+            maximum_altitude_m = (
+                altitude_m
+                if maximum_altitude_m is None
+                else max(maximum_altitude_m, altitude_m)
+            )
+            if altitude_m <= TERMINAL_LANDING_ALTITUDE_THRESHOLD_M:
+                landed_observed = True
+            continue
+
+        if message_type == "HEARTBEAT" or hasattr(message, "base_mode"):
+            if not _heartbeat_is_armed(message):
+                disarmed_observed = True
+                if landed_observed or any(
+                    sequence >= final_sequence for sequence in observed_sequences
+                ):
+                    return _recovery_evidence_from_observations(
+                        trigger_observation,
+                        minimum_altitude_m,
+                        maximum_altitude_m,
+                        observed_sequences,
+                        landed_observed,
+                        disarmed_observed,
+                    )
+            continue
 
 
 def execute_auto_mission_with_gps_outage(
@@ -874,10 +1050,11 @@ def execute_auto_mission_with_gps_outage(
     timeout_seconds: float = DEFAULT_CONTROL_TIMEOUT_SECONDS,
     *,
     outage_trigger_sequence: int = 2,
+    trigger_definition: Optional[Any] = None,
     injected_fix_type: float = 1.0,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> AutoMissionGpsOutageResult:
-    """Run an AUTO mission and inject a controlled SITL GPS outage at sequence 2."""
+    """Run an AUTO mission and inject a controlled SITL GPS outage at a trusted trigger."""
     mission_item_count = upload_mission(connection, mission_path, timeout_seconds)
     if progress_callback is not None:
         progress_callback(f"Mission uploaded: {mission_item_count} items")
@@ -890,7 +1067,37 @@ def execute_auto_mission_with_gps_outage(
     if progress_callback is not None:
         progress_callback("Armed confirmed")
 
-    takeoff(connection, takeoff_staging_altitude_m, timeout_seconds)
+    trigger = _trusted_trigger_from_definition(
+        trigger_definition,
+        outage_trigger_sequence,
+    )
+    early_takeoff_phase = (
+        isinstance(trigger, FlightPhaseTrigger)
+        and trigger.phase in {"takeoff", "climb"}
+    )
+    trigger_observation = None
+
+    if early_takeoff_phase:
+        _send_takeoff_command(connection, takeoff_staging_altitude_m)
+        trigger_observation = _wait_for_outage_trigger(
+            connection,
+            trigger,
+            mission_path,
+            DEFAULT_TRIGGER_TIMEOUT_SECONDS,
+            outage_trigger_sequence,
+            progress_callback,
+        )
+        outage_result = inject_gps_outage(
+            connection,
+            outage_duration_seconds,
+            timeout_seconds,
+            injected_fix_type=injected_fix_type,
+            progress_callback=progress_callback,
+        )
+        _wait_for_takeoff_altitude(connection, takeoff_staging_altitude_m, timeout_seconds)
+    else:
+        takeoff(connection, takeoff_staging_altitude_m, timeout_seconds)
+
     if progress_callback is not None:
         progress_callback("Staging altitude reached")
 
@@ -898,19 +1105,27 @@ def execute_auto_mission_with_gps_outage(
     if progress_callback is not None:
         progress_callback("Mode AUTO confirmed")
 
-    trigger_sequence = _wait_until_mission_sequence(
-        connection,
-        outage_trigger_sequence,
-        timeout_seconds,
-        progress_callback,
-    )
+    if trigger_observation is None:
+        trigger_observation = _wait_for_outage_trigger(
+            connection,
+            trigger,
+            mission_path,
+            DEFAULT_TRIGGER_TIMEOUT_SECONDS,
+            outage_trigger_sequence,
+            progress_callback,
+        )
+        outage_result = inject_gps_outage(
+            connection,
+            outage_duration_seconds,
+            timeout_seconds,
+            injected_fix_type=injected_fix_type,
+            progress_callback=progress_callback,
+        )
 
-    outage_result = inject_gps_outage(
-        connection,
-        outage_duration_seconds,
-        timeout_seconds,
-        injected_fix_type=injected_fix_type,
-        progress_callback=progress_callback,
+    trigger_sequence = (
+        trigger_observation.mission_sequence
+        if trigger_observation.mission_sequence is not None
+        else outage_trigger_sequence
     )
 
     if progress_callback is not None:
@@ -922,19 +1137,30 @@ def execute_auto_mission_with_gps_outage(
     )
 
     final_sequence = mission_item_count - 1
-    mission_progress_after_recovery = _observe_mission_progress_after_recovery(
+    recovery_progress_evidence = _observe_mission_progress_after_recovery(
         connection,
         trigger_sequence,
         final_sequence,
-        timeout_seconds,
+        DEFAULT_MISSION_COMPLETION_TIMEOUT_SECONDS,
+        trigger_observation,
         progress_callback,
     )
-
-    eventually_disarmed = wait_until_disarmed(
-        connection,
-        timeout_seconds=DEFAULT_MISSION_COMPLETION_TIMEOUT_SECONDS,
+    mission_progress_after_recovery = (
+        recovery_progress_evidence.post_recovery_sequences
     )
-    if progress_callback is not None:
+
+    eventually_disarmed = recovery_progress_evidence.disarmed_observed
+    if not eventually_disarmed:
+        eventually_disarmed = wait_until_disarmed(
+            connection,
+            timeout_seconds=DEFAULT_MISSION_COMPLETION_TIMEOUT_SECONDS,
+        )
+        recovery_progress_evidence = replace(
+            recovery_progress_evidence,
+            disarmed_observed=eventually_disarmed,
+        )
+
+    if progress_callback is not None and eventually_disarmed:
         progress_callback("Disarmed confirmed")
 
     final_sequence_observed = max(
@@ -946,12 +1172,48 @@ def execute_auto_mission_with_gps_outage(
         mission_item_count=mission_item_count,
         outage_result=outage_result,
         outage_trigger_sequence=trigger_sequence,
+        trigger_observation=trigger_observation,
+        recovery_progress_evidence=recovery_progress_evidence,
         mode_after_recovery=mode_after_recovery,
         remained_armed_during_outage=remained_armed,
         mission_progress_after_recovery=mission_progress_after_recovery,
         final_sequence_observed=final_sequence_observed,
         eventually_disarmed=eventually_disarmed,
     )
+
+
+def _trusted_trigger_from_definition(
+    trigger_definition: Optional[Any],
+    outage_trigger_sequence: int,
+) -> Any:
+    """Map trusted structured scenario trigger data to local trigger objects."""
+    if trigger_definition is None:
+        return MissionSequenceTrigger(outage_trigger_sequence)
+
+    trigger_type = getattr(trigger_definition, "type", "mission_sequence")
+
+    if trigger_type == "mission_sequence":
+        mission_sequence = getattr(trigger_definition, "mission_sequence", None)
+        return MissionSequenceTrigger(
+            outage_trigger_sequence if mission_sequence is None else int(mission_sequence)
+        )
+
+    if trigger_type == "flight_phase":
+        return FlightPhaseTrigger(str(getattr(trigger_definition, "phase")))
+
+    if trigger_type == "between_waypoints":
+        return BetweenWaypointsTrigger(
+            int(getattr(trigger_definition, "from_sequence")),
+            int(getattr(trigger_definition, "to_sequence")),
+            float(getattr(trigger_definition, "progress_fraction")),
+        )
+
+    if trigger_type == "waypoint_transition":
+        return WaypointTransitionTrigger(
+            int(getattr(trigger_definition, "mission_sequence"))
+        )
+
+    raise ScenarioValidationError(f"Unsupported trigger type: {trigger_type}.")
 
 
 def _build_parser() -> argparse.ArgumentParser:

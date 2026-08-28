@@ -498,12 +498,22 @@ class AutoMissionTests(unittest.TestCase):
             previous_sequence,
             final_sequence,
             timeout_seconds,
+            trigger_observation=None,
             progress_callback=None,
         ):
             operations.append(
                 ("observe_mission_progress_after_recovery", previous_sequence, final_sequence)
             )
-            return (3, 4, 5)
+            return mission_runner.RecoveryProgressEvidence(
+                trigger_type=None,
+                flight_phase=None,
+                trigger_altitude_m=None,
+                minimum_post_recovery_altitude_m=None,
+                maximum_post_recovery_altitude_m=None,
+                post_recovery_sequences=(3, 4, 5),
+                landed_observed=True,
+                disarmed_observed=True,
+            )
 
         def fake_wait_until_disarmed(connection, timeout_seconds=30.0):
             operations.append(("wait_until_disarmed", timeout_seconds))
@@ -540,9 +550,30 @@ class AutoMissionTests(unittest.TestCase):
                 mission_runner.wait_until_disarmed,
             ) = originals
 
+        wait_operation = next(
+            operation
+            for operation in operations
+            if operation[0] == "wait_until_mission_sequence" and operation[1] == 2
+        )
+        inject_operation = ("inject_gps_outage", 5.0, 4.0)
+        observe_operation = next(
+            operation
+            for operation in operations
+            if operation[0] == "observe_mission_progress_after_recovery"
+        )
+
+        self.assertEqual(
+            wait_operation[2],
+            mission_runner.DEFAULT_TRIGGER_TIMEOUT_SECONDS,
+        )
+        self.assertIn(inject_operation, operations)
         self.assertLess(
-            operations.index(("wait_until_mission_sequence", 2, 4.0)),
-            operations.index(("inject_gps_outage", 5.0, 4.0)),
+            operations.index(wait_operation),
+            operations.index(inject_operation),
+        )
+        self.assertLess(
+            operations.index(inject_operation),
+            operations.index(observe_operation),
         )
         self.assertEqual(result.mission_item_count, 6)
         self.assertEqual(result.mode_after_recovery, "AUTO")

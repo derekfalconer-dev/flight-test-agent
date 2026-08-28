@@ -32,3 +32,21 @@ Environment variables:
 - `OPENAI_MODEL`: optional model override. A CLI `--model` option is also available.
 
 Generated files use `.proposed.yaml` terminology and are not overwritten unless `--overwrite` is supplied. Campaign proposal YAML is formatted as a human-review document with a campaign header, summary counts, test-card-style case entries, concise `status` / `blocked_by` fields, and a readable capability backlog. Human review is required before using any generated proposal with the separate mission execution path.
+
+## Trusted trigger capabilities
+
+Trusted GPS-loss scenarios may now use deterministic local trigger types:
+
+- `mission_sequence`: fires when mission telemetry reaches or passes a concrete sequence.
+- `flight_phase`: fires when local telemetry matches one of `takeoff`, `climb`, `cruise`, `descent`, `landing`, or `rtl`.
+- `between_waypoints`: projects current lat/lon onto the trusted mission leg and fires when clamped along-track progress reaches the requested fraction.
+- `waypoint_transition`: fires when mission telemetry advances into a requested sequence.
+
+Flight phases are explicit predicates over observed mode, armed state, relative altitude, and climb rate; free-form LLM descriptions never decide live trigger timing. As these trigger capabilities become trusted, campaign cases using them can become `EXECUTABLE`, while unsupported fault concepts such as repeated GPS loss or degraded GPS recovery remain `BLOCKED`.
+
+Live SITL examples are intentionally manual and require an explicit execution flag:
+
+```bash
+python src/mission_runner.py --execute-scenario --scenario scenarios/req_nav_001.yaml
+python src/campaign.py --requirement-id REQ-NAV-001 --requirement-text "During an autonomous mission, a 5-second GPS loss shall not cause loss of the vehicle and the mission shall resume after GPS restoration." --output scenarios/generated/req_nav_001_campaign.proposed.yaml --overwrite
+```

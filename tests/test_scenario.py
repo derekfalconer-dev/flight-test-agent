@@ -271,6 +271,7 @@ class ScenarioExecutionTests(unittest.TestCase):
             timeout_seconds=30.0,
             *,
             outage_trigger_sequence=2,
+            trigger_definition=None,
             injected_fix_type=1.0,
             progress_callback=None,
         ):

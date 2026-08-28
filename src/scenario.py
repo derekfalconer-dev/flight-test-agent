@@ -13,6 +13,10 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only without PyYAML.
 
 
 SUPPORTED_FAULT_TYPES = frozenset({"gps_fix_loss"})
+SUPPORTED_TRIGGER_TYPES = frozenset(
+    {"mission_sequence", "flight_phase", "between_waypoints", "waypoint_transition"}
+)
+SUPPORTED_FLIGHT_PHASES = frozenset({"takeoff", "climb", "cruise", "descent", "landing", "rtl"})
 
 
 class ScenarioValidationError(ValueError):
@@ -30,7 +34,12 @@ class MissionDefinition:
 class TriggerDefinition:
     """Scenario trigger configuration."""
 
-    mission_sequence: int
+    type: str
+    mission_sequence: Optional[int] = None
+    phase: Optional[str] = None
+    from_sequence: Optional[int] = None
+    to_sequence: Optional[int] = None
+    progress_fraction: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -184,7 +193,6 @@ def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
 
     _reject_unknown_fields(requirement, frozenset({"id", "text"}), "requirement")
     _reject_unknown_fields(mission, frozenset({"path"}), "mission")
-    _reject_unknown_fields(trigger, frozenset({"mission_sequence"}), "trigger")
     _reject_unknown_fields(
         fault,
         frozenset({"type", "duration_seconds", "injected_fix_type"}),
@@ -209,9 +217,55 @@ def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
     requirement_text = _required_string(requirement, "text", "requirement")
     mission_path = _required_string(mission, "path", "mission")
 
-    mission_sequence = _required_int(trigger, "mission_sequence", "trigger")
-    if mission_sequence < 0:
-        raise ScenarioValidationError("trigger.mission_sequence must be non-negative.")
+    trigger_type = trigger.get("type", "mission_sequence")
+    if not isinstance(trigger_type, str) or not trigger_type.strip():
+        raise ScenarioValidationError("trigger.type must be a non-empty string.")
+    trigger_type = trigger_type.strip()
+    if trigger_type not in SUPPORTED_TRIGGER_TYPES:
+        raise ScenarioValidationError(f"Unsupported trigger type: {trigger_type}.")
+
+    allowed_trigger_fields_by_type = {
+        "mission_sequence": frozenset({"type", "mission_sequence"}),
+        "flight_phase": frozenset({"type", "phase"}),
+        "between_waypoints": frozenset(
+            {"type", "from_sequence", "to_sequence", "progress_fraction"}
+        ),
+        "waypoint_transition": frozenset({"type", "mission_sequence"}),
+    }
+    _reject_unknown_fields(
+        trigger,
+        allowed_trigger_fields_by_type[trigger_type],
+        "trigger",
+    )
+
+    mission_sequence: Optional[int] = None
+    phase: Optional[str] = None
+    from_sequence: Optional[int] = None
+    to_sequence: Optional[int] = None
+    progress_fraction: Optional[float] = None
+
+    if trigger_type in {"mission_sequence", "waypoint_transition"}:
+        mission_sequence = _required_int(trigger, "mission_sequence", "trigger")
+        if mission_sequence < 0:
+            raise ScenarioValidationError("trigger.mission_sequence must be non-negative.")
+
+    if trigger_type == "flight_phase":
+        phase = _required_string(trigger, "phase", "trigger")
+        if phase not in SUPPORTED_FLIGHT_PHASES:
+            raise ScenarioValidationError(f"Unsupported flight phase: {phase}.")
+
+    if trigger_type == "between_waypoints":
+        from_sequence = _required_int(trigger, "from_sequence", "trigger")
+        to_sequence = _required_int(trigger, "to_sequence", "trigger")
+        progress_fraction = _required_float(trigger, "progress_fraction", "trigger")
+        if from_sequence < 0:
+            raise ScenarioValidationError("trigger.from_sequence must be non-negative.")
+        if to_sequence < 0:
+            raise ScenarioValidationError("trigger.to_sequence must be non-negative.")
+        if not 0.0 <= progress_fraction <= 1.0:
+            raise ScenarioValidationError(
+                "trigger.progress_fraction must be between 0 and 1."
+            )
 
     fault_type = _required_string(fault, "type", "fault")
     if fault_type not in SUPPORTED_FAULT_TYPES:
@@ -259,7 +313,14 @@ def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
         requirement_id=requirement_id,
         requirement_text=requirement_text,
         mission=MissionDefinition(path=mission_path),
-        trigger=TriggerDefinition(mission_sequence=mission_sequence),
+        trigger=TriggerDefinition(
+            type=trigger_type,
+            mission_sequence=mission_sequence,
+            phase=phase,
+            from_sequence=from_sequence,
+            to_sequence=to_sequence,
+            progress_fraction=progress_fraction,
+        ),
         fault=FaultDefinition(
             type=fault_type,
             duration_seconds=duration_seconds,
@@ -318,7 +379,8 @@ def execute_scenario(
         outage_duration_seconds=scenario.fault.duration_seconds,
         takeoff_staging_altitude_m=takeoff_staging_altitude_m,
         timeout_seconds=timeout_seconds,
-        outage_trigger_sequence=scenario.trigger.mission_sequence,
+        outage_trigger_sequence=scenario.trigger.mission_sequence or 0,
+        trigger_definition=scenario.trigger,
         injected_fix_type=scenario.fault.injected_fix_type,
         progress_callback=progress_callback,
     )

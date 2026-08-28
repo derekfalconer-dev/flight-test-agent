@@ -36,6 +36,10 @@ class VehicleState:
     relative_altitude_m: float
     gps_fix_type: int
     satellites_visible: int
+    climb_rate_mps: Optional[float] = None
+    latitude_deg: Optional[float] = None
+    longitude_deg: Optional[float] = None
+    current_mission_sequence: Optional[int] = None
 
 
 def _wait_for_message(connection: Any, message_type: str, timeout_seconds: float) -> Any:
@@ -56,6 +60,20 @@ def _required_int_attribute(message: Any, attribute_name: str, message_type: str
         raise RuntimeError(f"MAVLink {message_type} message missing {attribute_name}.")
 
     return int(value)
+
+
+def _optional_int_attribute(message: Any, attribute_name: str) -> Optional[int]:
+    """Return an optional integer MAVLink message attribute."""
+    value = getattr(message, attribute_name, None)
+    return int(value) if value is not None else None
+
+
+def _climb_rate_mps_from_vz(vz_cm_s: Optional[int]) -> Optional[float]:
+    """Convert MAVLink GLOBAL_POSITION_INT.vz to climb rate, positive upward."""
+    if vz_cm_s is None:
+        return None
+
+    return -float(vz_cm_s) / 100.0
 
 
 def _mode_from_connection_mapping(connection: Any, custom_mode: int) -> Optional[str]:
@@ -118,6 +136,8 @@ def read_vehicle_state(
         "relative_alt",
         "GLOBAL_POSITION_INT",
     )
+    latitude = _optional_int_attribute(global_position, "lat")
+    longitude = _optional_int_attribute(global_position, "lon")
 
     return VehicleState(
         armed=bool(base_mode & MAV_MODE_FLAG_SAFETY_ARMED),
@@ -129,6 +149,11 @@ def read_vehicle_state(
             "satellites_visible",
             "GPS_RAW_INT",
         ),
+        climb_rate_mps=_climb_rate_mps_from_vz(
+            _optional_int_attribute(global_position, "vz")
+        ),
+        latitude_deg=latitude / 10000000.0 if latitude is not None else None,
+        longitude_deg=longitude / 10000000.0 if longitude is not None else None,
     )
 
 

@@ -308,9 +308,9 @@ class CampaignTests(unittest.TestCase):
 
         case = result.characterization_cases[0]
         self.assertEqual(campaign.BLOCKED, case.executable_status)
-        self.assertEqual(("waypoint_transition trigger",), case.missing_capabilities)
+        self.assertEqual(("waypoint_transition mission_sequence",), case.missing_capabilities)
         self.assertEqual(
-            "waypoint_transition trigger",
+            "waypoint_transition mission_sequence",
             result.capability_gaps[0].capability,
         )
         self.assertEqual(
@@ -437,10 +437,10 @@ class CampaignTests(unittest.TestCase):
         )
 
         gaps = {gap.capability: gap for gap in result.capability_gaps}
-        self.assertEqual(2, gaps["waypoint_transition trigger"].count)
+        self.assertEqual(2, gaps["waypoint_transition mission_sequence"].count)
         self.assertEqual(
             ("transition-a", "transition-b"),
-            gaps["waypoint_transition trigger"].case_ids,
+            gaps["waypoint_transition mission_sequence"].case_ids,
         )
         self.assertEqual(1, gaps["repeated_gps_loss fault"].count)
         self.assertEqual(("repeated-a",), gaps["repeated_gps_loss fault"].case_ids)
@@ -534,7 +534,7 @@ class CampaignTests(unittest.TestCase):
             written["characterization_cases"][0]["status"],
         )
         self.assertEqual(
-            "waypoint_transition trigger",
+            "waypoint_transition mission_sequence",
             written["capability_backlog"][0]["capability"],
         )
         self.assertNotIn("execution_status", written["verification_cases"][0])
@@ -570,7 +570,7 @@ class CampaignTests(unittest.TestCase):
         self.assertNotIn("execution_status", executable_case)
         self.assertNotIn("execution_status", blocked_case)
         self.assertNotIn("blocked_by", executable_case)
-        self.assertEqual(["waypoint_transition trigger"], blocked_case["blocked_by"])
+        self.assertEqual(["waypoint_transition mission_sequence"], blocked_case["blocked_by"])
 
         self.assertIsInstance(executable_case["acceptance"], list)
         self.assertIn(campaign.ACCEPTANCE_GPS_LOSS_OBSERVED, executable_case["acceptance"])
@@ -583,7 +583,7 @@ class CampaignTests(unittest.TestCase):
         self.assertNotIn("description", executable_case["fault"])
 
         backlog_item = written["capability_backlog"][0]
-        self.assertEqual("waypoint_transition trigger", backlog_item["capability"])
+        self.assertEqual("waypoint_transition mission_sequence", backlog_item["capability"])
         self.assertEqual(1, backlog_item["unlocks_cases"])
         self.assertEqual(["waypoint-transition-outage"], backlog_item["cases"])
         self.assertNotIn("count", backlog_item)
@@ -602,7 +602,7 @@ class CampaignTests(unittest.TestCase):
             result.characterization_cases[0].executable_status,
         )
         self.assertEqual(
-            ("waypoint_transition trigger",),
+            ("waypoint_transition mission_sequence",),
             result.characterization_cases[0].missing_capabilities,
         )
 
@@ -713,7 +713,7 @@ class CampaignTests(unittest.TestCase):
             result.verification_cases[0].executable_status,
         )
 
-    def test_flight_phase_takeoff_is_blocked(self):
+    def test_flight_phase_takeoff_is_executable(self):
         result = campaign.build_campaign_definition_from_model_data(
             REQUIREMENT_ID,
             REQUIREMENT_TEXT,
@@ -721,28 +721,28 @@ class CampaignTests(unittest.TestCase):
         )
 
         case = result.characterization_cases[0]
-        self.assertEqual(campaign.BLOCKED, case.executable_status)
-        self.assertEqual(("flight_phase trigger",), case.missing_capabilities)
+        self.assertEqual(campaign.EXECUTABLE, case.executable_status)
+        self.assertEqual((), case.missing_capabilities)
 
-    def test_flight_phase_landing_is_blocked(self):
+    def test_flight_phase_landing_is_executable(self):
         result = campaign.build_campaign_definition_from_model_data(
             REQUIREMENT_ID,
             REQUIREMENT_TEXT,
             model_data_with_cases(flight_phase_case_data("landing")),
         )
 
-        self.assertEqual(campaign.BLOCKED, result.characterization_cases[0].executable_status)
+        self.assertEqual(campaign.EXECUTABLE, result.characterization_cases[0].executable_status)
 
-    def test_flight_phase_rtl_is_blocked(self):
+    def test_flight_phase_rtl_is_executable(self):
         result = campaign.build_campaign_definition_from_model_data(
             REQUIREMENT_ID,
             REQUIREMENT_TEXT,
             model_data_with_cases(flight_phase_case_data("rtl")),
         )
 
-        self.assertEqual(campaign.BLOCKED, result.characterization_cases[0].executable_status)
+        self.assertEqual(campaign.EXECUTABLE, result.characterization_cases[0].executable_status)
 
-    def test_between_waypoints_trigger_is_blocked(self):
+    def test_between_waypoints_trigger_is_executable(self):
         result = campaign.build_campaign_definition_from_model_data(
             REQUIREMENT_ID,
             REQUIREMENT_TEXT,
@@ -750,8 +750,8 @@ class CampaignTests(unittest.TestCase):
         )
 
         case = result.characterization_cases[0]
-        self.assertEqual(campaign.BLOCKED, case.executable_status)
-        self.assertEqual(("between_waypoints trigger",), case.missing_capabilities)
+        self.assertEqual(campaign.EXECUTABLE, case.executable_status)
+        self.assertEqual((), case.missing_capabilities)
 
     def test_degraded_gps_recovery_fault_is_blocked(self):
         result = campaign.build_campaign_definition_from_model_data(
@@ -889,13 +889,12 @@ class CampaignTests(unittest.TestCase):
 
         self.assertEqual(
             [
-                "flight_phase trigger",
                 "repeated_gps_loss fault",
-                "waypoint_transition trigger",
+                "waypoint_transition mission_sequence",
             ],
             [gap.capability for gap in result.capability_gaps],
         )
-        self.assertEqual([2, 2, 1], [gap.count for gap in result.capability_gaps])
+        self.assertEqual([2, 1], [gap.count for gap in result.capability_gaps])
 
     def test_cli_output_prints_human_reviewable_campaign(self):
         result = campaign.build_campaign_definition_from_model_data(
@@ -936,12 +935,12 @@ class CampaignTests(unittest.TestCase):
         self.assertIn("EXECUTABLE", printed)
         self.assertIn("BLOCKED", printed)
         self.assertIn("Missing:", printed)
-        self.assertIn("waypoint_transition trigger", printed)
+        self.assertIn("waypoint_transition mission_sequence", printed)
         self.assertIn("CAPABILITY BACKLOG", printed)
         self.assertIn("SUMMARY", printed)
         self.assertIn("Total cases: 5", printed)
-        self.assertIn("Executable now: 2", printed)
-        self.assertIn("Blocked: 3", printed)
+        self.assertIn("Executable now: 3", printed)
+        self.assertIn("Blocked: 2", printed)
         self.assertIn("NOT EXECUTED", printed)
 
     def test_planning_does_not_invoke_mission_execution(self):
@@ -969,6 +968,75 @@ class CampaignTests(unittest.TestCase):
 
         self.assertFalse(fake_mission_runner.called)
         self.assertEqual(campaign.EXECUTABLE, result.verification_cases[0].executable_status)
+
+    def test_waypoint_transition_with_sequence_is_executable(self):
+        result = campaign.build_campaign_definition_from_model_data(
+            REQUIREMENT_ID,
+            REQUIREMENT_TEXT,
+            model_data_with_cases(
+                unsupported_trigger_case_data(
+                    trigger={
+                        "type": campaign.PROPOSED_TRIGGER_WAYPOINT_TRANSITION,
+                        "mission_sequence": 3,
+                        "description": "Trigger entering sequence 3.",
+                    }
+                )
+            ),
+        )
+
+        case = result.characterization_cases[0]
+        self.assertEqual(campaign.EXECUTABLE, case.executable_status)
+        self.assertEqual((), case.missing_capabilities)
+
+    def test_executable_case_to_scenario_supports_new_trigger_types(self):
+        for trigger_data, expected_type in (
+            (
+                {
+                    "type": campaign.PROPOSED_TRIGGER_FLIGHT_PHASE,
+                    "mission_sequence": None,
+                    "phase": "landing",
+                    "description": "Landing.",
+                },
+                campaign.PROPOSED_TRIGGER_FLIGHT_PHASE,
+            ),
+            (
+                {
+                    "type": campaign.PROPOSED_TRIGGER_BETWEEN_WAYPOINTS,
+                    "from_sequence": 2,
+                    "to_sequence": 3,
+                    "progress_fraction": 0.5,
+                    "description": "Halfway.",
+                },
+                campaign.PROPOSED_TRIGGER_BETWEEN_WAYPOINTS,
+            ),
+            (
+                {
+                    "type": campaign.PROPOSED_TRIGGER_WAYPOINT_TRANSITION,
+                    "mission_sequence": 3,
+                    "description": "Transition.",
+                },
+                campaign.PROPOSED_TRIGGER_WAYPOINT_TRANSITION,
+            ),
+        ):
+            with self.subTest(expected_type=expected_type):
+                result = campaign.build_campaign_definition_from_model_data(
+                    REQUIREMENT_ID,
+                    REQUIREMENT_TEXT,
+                    model_data_with_cases(
+                        direct_executable_case_data(
+                            category=campaign.CHARACTERIZATION_CASE,
+                            trigger=trigger_data,
+                        )
+                    ),
+                )
+
+                scenario_definition = campaign.executable_case_to_scenario(
+                    result.characterization_cases[0],
+                    REQUIREMENT_ID,
+                    REQUIREMENT_TEXT,
+                )
+
+                self.assertEqual(expected_type, scenario_definition.trigger.type)
 
     def test_maximum_campaign_size_is_enforced(self):
         cases = [

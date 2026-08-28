@@ -31,6 +31,22 @@ def make_outage_result(**overrides):
     return SimpleNamespace(**values)
 
 
+def make_recovery_evidence(**overrides):
+    """Create deterministic synthetic post-recovery progress evidence."""
+    values = {
+        "trigger_type": "mission_sequence",
+        "flight_phase": None,
+        "trigger_altitude_m": None,
+        "minimum_post_recovery_altitude_m": None,
+        "maximum_post_recovery_altitude_m": None,
+        "post_recovery_sequences": (3, 4, 5),
+        "landed_observed": True,
+        "disarmed_observed": True,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
 def make_result(**overrides):
     """Create a deterministic synthetic AUTO mission GPS outage result."""
     outage_result = overrides.pop("outage_result", make_outage_result())
@@ -40,6 +56,7 @@ def make_result(**overrides):
         "outage_trigger_sequence": 2,
         "mode_after_recovery": "AUTO",
         "remained_armed_during_outage": True,
+        "recovery_progress_evidence": make_recovery_evidence(),
         "mission_progress_after_recovery": (3, 4, 5),
         "final_sequence_observed": 5,
         "eventually_disarmed": True,
@@ -168,7 +185,446 @@ class ReqNav001EvaluationTests(unittest.TestCase):
         self.assertFalse(evaluation.passed)
         mission_resumed = criterion_by_name(evaluation, "Mission resumed")
         self.assertFalse(mission_resumed.passed)
-        self.assertEqual(mission_resumed.observed, "not observed")
+        self.assertEqual(
+            mission_resumed.observed,
+            "trigger mission sequence=2, post-recovery sequences=()",
+        )
+
+    def test_legacy_mission_sequence_result_still_passes_mission_resumed(self):
+        evaluation = metrics.evaluate_req_nav_001(make_result())
+
+        mission_resumed = criterion_by_name(evaluation, "Mission resumed")
+        self.assertTrue(mission_resumed.passed)
+        self.assertEqual(
+            mission_resumed.observed,
+            "trigger mission sequence=2, post-recovery sequences=(3, 4, 5)",
+        )
+
+    def test_between_waypoints_trigger_observation_passes_mission_resumed(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="between_waypoints",
+                    mission_sequence=2,
+                    progress_fraction=0.501,
+                ),
+                mission_progress_after_recovery=(4, 5),
+            )
+        )
+
+        self.assertTrue(criterion_by_name(evaluation, "Mission resumed").passed)
+
+    def test_waypoint_transition_trigger_observation_passes_mission_resumed(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="waypoint_transition",
+                    mission_sequence=3,
+                ),
+                mission_progress_after_recovery=(4, 5),
+            )
+        )
+
+        self.assertTrue(criterion_by_name(evaluation, "Mission resumed").passed)
+
+    def test_missing_trigger_mission_sequence_evidence_fails_mission_resumed(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    mission_sequence=None,
+                    flight_phase="takeoff",
+                ),
+                mission_progress_after_recovery=(4, 5),
+            )
+        )
+
+        post_fault_progress = criterion_by_name(evaluation, "Post-fault progress")
+        self.assertFalse(evaluation.passed)
+        self.assertFalse(post_fault_progress.passed)
+        self.assertEqual(
+            post_fault_progress.observed,
+            (
+                "trigger phase=takeoff, "
+                "trigger altitude=not observed, "
+                "minimum post-recovery altitude=not observed, "
+                "maximum post-recovery altitude=not observed, "
+                "post-recovery sequences=(3, 4, 5), "
+                "landed=True, "
+                "disarmed=True"
+            ),
+        )
+        self.assertEqual(
+            post_fault_progress.expected,
+            (
+                "vehicle remains armed and altitude increases by at least "
+                "1 m or mission sequence advances"
+            ),
+        )
+
+    def test_trigger_observation_takes_precedence_over_legacy_none(self):
+        result = make_result(
+            outage_trigger_sequence=None,
+            trigger_observation=SimpleNamespace(
+                trigger_type="between_waypoints",
+                mission_sequence=2,
+                progress_fraction=0.501,
+            ),
+            mission_progress_after_recovery=(4, 5),
+        )
+
+        self.assertEqual(metrics.resolve_trigger_mission_sequence(result), 2)
+        self.assertTrue(
+            criterion_by_name(
+                metrics.evaluate_req_nav_001(result),
+                "Mission resumed",
+            ).passed
+        )
+
+    def test_trigger_observation_takes_precedence_over_inconsistent_legacy_value(self):
+        result = make_result(
+            outage_trigger_sequence=99,
+            trigger_observation=SimpleNamespace(
+                trigger_type="waypoint_transition",
+                mission_sequence=3,
+            ),
+            mission_progress_after_recovery=(4, 5),
+        )
+
+        evaluation = metrics.evaluate_req_nav_001(result)
+        mission_resumed = criterion_by_name(evaluation, "Mission resumed")
+
+        self.assertEqual(metrics.resolve_trigger_mission_sequence(result), 3)
+        self.assertTrue(mission_resumed.passed)
+        self.assertEqual(
+            mission_resumed.observed,
+            "trigger mission sequence=3, post-recovery sequences=(4, 5)",
+        )
+
+    def test_live_style_between_waypoints_result_passes_overall(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="between_waypoints",
+                    mission_sequence=2,
+                    progress_fraction=0.501,
+                ),
+                mission_progress_after_recovery=(4, 5),
+            )
+        )
+
+        self.assertTrue(evaluation.passed)
+
+    def test_waypoint_transition_behavior_remains_sequence_based(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="waypoint_transition",
+                    mission_sequence=3,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="waypoint_transition",
+                    post_recovery_sequences=(4, 5),
+                    landed_observed=False,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(4, 5),
+            )
+        )
+
+        mission_resumed = criterion_by_name(evaluation, "Mission resumed")
+        self.assertTrue(mission_resumed.passed)
+        self.assertEqual(
+            mission_resumed.observed,
+            "trigger mission sequence=3, post-recovery sequences=(4, 5)",
+        )
+
+    def test_descent_phase_progress_passes_with_altitude_decrease(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="descent",
+                    mission_sequence=5,
+                    relative_altitude_m=15.0,
+                    mode="AUTO",
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="descent",
+                    trigger_altitude_m=15.0,
+                    minimum_post_recovery_altitude_m=8.0,
+                    maximum_post_recovery_altitude_m=14.5,
+                    post_recovery_sequences=(),
+                    landed_observed=False,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(),
+            )
+        )
+
+        progress = criterion_by_name(evaluation, "Post-fault progress")
+        self.assertTrue(progress.passed)
+        self.assertIn("trigger phase=descent", progress.observed)
+        self.assertIn("minimum post-recovery altitude=8 m", progress.observed)
+        self.assertIn("disarmed=True", progress.observed)
+
+    def test_descent_phase_progress_fails_without_altitude_decrease(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="descent",
+                    mission_sequence=5,
+                    relative_altitude_m=15.0,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="descent",
+                    trigger_altitude_m=15.0,
+                    minimum_post_recovery_altitude_m=14.5,
+                    maximum_post_recovery_altitude_m=15.0,
+                    post_recovery_sequences=(),
+                    landed_observed=False,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(),
+            )
+        )
+
+        self.assertFalse(criterion_by_name(evaluation, "Post-fault progress").passed)
+
+    def test_landing_phase_progress_passes_with_low_altitude_and_disarm(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="landing",
+                    mission_sequence=5,
+                    relative_altitude_m=1.2,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="landing",
+                    trigger_altitude_m=1.2,
+                    minimum_post_recovery_altitude_m=0.2,
+                    maximum_post_recovery_altitude_m=1.0,
+                    post_recovery_sequences=(),
+                    landed_observed=True,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(),
+            )
+        )
+
+        self.assertTrue(criterion_by_name(evaluation, "Post-fault progress").passed)
+
+    def test_landing_phase_progress_fails_with_disarm_but_no_landing_evidence(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="landing",
+                    mission_sequence=5,
+                    relative_altitude_m=1.2,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="landing",
+                    trigger_altitude_m=1.2,
+                    minimum_post_recovery_altitude_m=0.8,
+                    maximum_post_recovery_altitude_m=1.0,
+                    post_recovery_sequences=(),
+                    landed_observed=False,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(),
+            )
+        )
+
+        self.assertFalse(criterion_by_name(evaluation, "Post-fault progress").passed)
+
+    def test_rtl_terminal_sequence_passes_with_landing_and_disarm_without_later_sequence(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="rtl",
+                    mission_sequence=5,
+                    relative_altitude_m=14.0,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="rtl",
+                    trigger_altitude_m=14.0,
+                    minimum_post_recovery_altitude_m=0.2,
+                    maximum_post_recovery_altitude_m=13.0,
+                    post_recovery_sequences=(),
+                    landed_observed=True,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(),
+            )
+        )
+
+        self.assertTrue(criterion_by_name(evaluation, "Post-fault progress").passed)
+        self.assertNotIn("sequence > 5", evaluation.summary)
+
+    def test_rtl_phase_progress_fails_without_terminal_progress_evidence(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="rtl",
+                    mission_sequence=5,
+                    relative_altitude_m=14.0,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="rtl",
+                    trigger_altitude_m=14.0,
+                    minimum_post_recovery_altitude_m=13.0,
+                    maximum_post_recovery_altitude_m=14.0,
+                    post_recovery_sequences=(),
+                    landed_observed=False,
+                    disarmed_observed=False,
+                ),
+                mission_progress_after_recovery=(),
+                eventually_disarmed=False,
+            )
+        )
+
+        self.assertFalse(criterion_by_name(evaluation, "Post-fault progress").passed)
+
+    def test_takeoff_phase_progress_passes_with_altitude_increase(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="takeoff",
+                    mission_sequence=1,
+                    relative_altitude_m=1.0,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="takeoff",
+                    trigger_altitude_m=1.0,
+                    minimum_post_recovery_altitude_m=1.2,
+                    maximum_post_recovery_altitude_m=3.0,
+                    post_recovery_sequences=(),
+                    landed_observed=False,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(),
+            )
+        )
+
+        self.assertTrue(criterion_by_name(evaluation, "Post-fault progress").passed)
+
+    def test_climb_phase_progress_fails_without_increase_or_mission_progress(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="climb",
+                    mission_sequence=1,
+                    relative_altitude_m=5.0,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="climb",
+                    trigger_altitude_m=5.0,
+                    minimum_post_recovery_altitude_m=4.8,
+                    maximum_post_recovery_altitude_m=5.4,
+                    post_recovery_sequences=(),
+                    landed_observed=False,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(),
+            )
+        )
+
+        self.assertFalse(criterion_by_name(evaluation, "Post-fault progress").passed)
+
+    def test_cruise_phase_progress_passes_with_later_mission_sequence(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                trigger_observation=SimpleNamespace(
+                    trigger_type="flight_phase",
+                    flight_phase="cruise",
+                    mission_sequence=3,
+                    relative_altitude_m=10.0,
+                ),
+                recovery_progress_evidence=make_recovery_evidence(
+                    trigger_type="flight_phase",
+                    flight_phase="cruise",
+                    trigger_altitude_m=10.0,
+                    post_recovery_sequences=(4,),
+                    landed_observed=False,
+                    disarmed_observed=True,
+                ),
+                mission_progress_after_recovery=(4,),
+            )
+        )
+
+        self.assertTrue(criterion_by_name(evaluation, "Post-fault progress").passed)
+
+    def test_missing_trigger_observation_remains_deterministic_and_safe(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=None,
+                mission_progress_after_recovery=(4,),
+            )
+        )
+
+        self.assertFalse(evaluation.passed)
+        self.assertFalse(criterion_by_name(evaluation, "Mission resumed").passed)
+
+    def test_recovery_progress_does_not_introduce_phantom_sequence_labels(self):
+        evidence = make_recovery_evidence(
+            trigger_type="flight_phase",
+            flight_phase="rtl",
+            post_recovery_sequences=(),
+            landed_observed=True,
+            disarmed_observed=True,
+        )
+
+        self.assertEqual(evidence.post_recovery_sequences, ())
+        self.assertNotIn("landed", evidence.post_recovery_sequences)
+        self.assertNotIn("disarmed", evidence.post_recovery_sequences)
+
+    def test_summary_prints_trigger_observation_details_when_available(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(
+                outage_trigger_sequence=None,
+                trigger_observation=SimpleNamespace(
+                    trigger_type="between_waypoints",
+                    mission_sequence=2,
+                    progress_fraction=0.501,
+                ),
+                mission_progress_after_recovery=(4, 5),
+            )
+        )
+
+        self.assertIn("Trigger:\n  between_waypoints", evaluation.summary)
+        self.assertIn("  mission sequence: 2", evaluation.summary)
+        self.assertIn("  progress: 0.501", evaluation.summary)
+        self.assertIn(
+            "observed trigger mission sequence=2, post-recovery sequences=(4, 5)",
+            evaluation.summary,
+        )
 
     def test_overall_pass_only_when_all_criteria_pass(self):
         nominal_evaluation = metrics.evaluate_req_nav_001(make_result())

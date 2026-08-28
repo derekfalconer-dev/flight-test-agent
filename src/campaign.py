@@ -194,7 +194,14 @@ class CampaignPlanner(Protocol):
 
 DEFAULT_CAPABILITY_REGISTRY = CapabilityRegistry(
     faults=frozenset({TRUSTED_FAULT_GPS_FIX_LOSS}),
-    triggers=frozenset({TRUSTED_TRIGGER_MISSION_SEQUENCE}),
+    triggers=frozenset(
+        {
+            TRUSTED_TRIGGER_MISSION_SEQUENCE,
+            PROPOSED_TRIGGER_FLIGHT_PHASE,
+            PROPOSED_TRIGGER_BETWEEN_WAYPOINTS,
+            PROPOSED_TRIGGER_WAYPOINT_TRANSITION,
+        }
+    ),
     acceptance=frozenset(
         {
             ACCEPTANCE_GPS_LOSS_OBSERVED,
@@ -526,9 +533,17 @@ def _optional_positive_float(value: Any, field_name: str) -> Optional[float]:
 
 def _optional_fraction(value: Any, field_name: str) -> Optional[float]:
     """Validate an optional normalized fraction."""
-    result = _optional_positive_float(value, field_name)
-    if result is not None and result > 1:
-        raise CampaignModelOutputValidationError(f"{field_name} must be at most 1.")
+    if value is None:
+        return None
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CampaignModelOutputValidationError(f"{field_name} must be numeric.")
+
+    result = float(value)
+    if not 0.0 <= result <= 1.0:
+        raise CampaignModelOutputValidationError(
+            f"{field_name} must be between 0 and 1."
+        )
 
     return result
 
@@ -654,6 +669,31 @@ def _case_missing_capabilities(
     elif case.trigger.type == TRUSTED_TRIGGER_MISSION_SEQUENCE:
         if case.trigger.mission_sequence is None:
             missing.append("mission_sequence value")
+        elif not _mission_sequence_exists(case.trigger.mission_sequence, mission_path):
+            missing.append("mission_sequence_not_present")
+    elif case.trigger.type == PROPOSED_TRIGGER_FLIGHT_PHASE:
+        if case.trigger.phase not in SUPPORTED_FLIGHT_PHASES:
+            missing.append("supported flight_phase value")
+    elif case.trigger.type == PROPOSED_TRIGGER_BETWEEN_WAYPOINTS:
+        if case.trigger.from_sequence is None:
+            missing.append("between_waypoints from_sequence")
+        if case.trigger.to_sequence is None:
+            missing.append("between_waypoints to_sequence")
+        if case.trigger.progress_fraction is None:
+            missing.append("between_waypoints progress_fraction")
+        if (
+            case.trigger.from_sequence is not None
+            and not _mission_sequence_exists(case.trigger.from_sequence, mission_path)
+        ):
+            missing.append("from_sequence_not_present")
+        if (
+            case.trigger.to_sequence is not None
+            and not _mission_sequence_exists(case.trigger.to_sequence, mission_path)
+        ):
+            missing.append("to_sequence_not_present")
+    elif case.trigger.type == PROPOSED_TRIGGER_WAYPOINT_TRANSITION:
+        if case.trigger.mission_sequence is None:
+            missing.append("waypoint_transition mission_sequence")
         elif not _mission_sequence_exists(case.trigger.mission_sequence, mission_path):
             missing.append("mission_sequence_not_present")
 
@@ -910,11 +950,47 @@ def executable_case_to_scenario(
         joined = ", ".join(missing_capabilities)
         raise ValueError(f"Case is not executable with current capabilities: {joined}.")
 
-    if case.trigger.type != TRUSTED_TRIGGER_MISSION_SEQUENCE:
-        raise ValueError("Only mission_sequence trigger cases can become scenarios.")
-
-    if case.trigger.mission_sequence is None:
-        raise ValueError("Executable mission_sequence cases require mission_sequence.")
+    if case.trigger.type == TRUSTED_TRIGGER_MISSION_SEQUENCE:
+        if case.trigger.mission_sequence is None:
+            raise ValueError("Executable mission_sequence cases require mission_sequence.")
+        trigger_data = {
+            "type": TRUSTED_TRIGGER_MISSION_SEQUENCE,
+            "mission_sequence": case.trigger.mission_sequence,
+        }
+    elif case.trigger.type == PROPOSED_TRIGGER_FLIGHT_PHASE:
+        if case.trigger.phase is None:
+            raise ValueError("Executable flight_phase cases require phase.")
+        trigger_data = {
+            "type": PROPOSED_TRIGGER_FLIGHT_PHASE,
+            "phase": case.trigger.phase,
+        }
+    elif case.trigger.type == PROPOSED_TRIGGER_BETWEEN_WAYPOINTS:
+        if (
+            case.trigger.from_sequence is None
+            or case.trigger.to_sequence is None
+            or case.trigger.progress_fraction is None
+        ):
+            raise ValueError(
+                "Executable between_waypoints cases require from_sequence, "
+                "to_sequence, and progress_fraction."
+            )
+        trigger_data = {
+            "type": PROPOSED_TRIGGER_BETWEEN_WAYPOINTS,
+            "from_sequence": case.trigger.from_sequence,
+            "to_sequence": case.trigger.to_sequence,
+            "progress_fraction": case.trigger.progress_fraction,
+        }
+    elif case.trigger.type == PROPOSED_TRIGGER_WAYPOINT_TRANSITION:
+        if case.trigger.mission_sequence is None:
+            raise ValueError(
+                "Executable waypoint_transition cases require mission_sequence."
+            )
+        trigger_data = {
+            "type": PROPOSED_TRIGGER_WAYPOINT_TRANSITION,
+            "mission_sequence": case.trigger.mission_sequence,
+        }
+    else:
+        raise ValueError(f"Unsupported executable trigger type: {case.trigger.type}.")
 
     if case.fault.type != TRUSTED_FAULT_GPS_FIX_LOSS:
         raise ValueError("Only gps_fix_loss fault cases can become scenarios.")
@@ -937,9 +1013,7 @@ def executable_case_to_scenario(
         "mission": {
             "path": mission_path,
         },
-        "trigger": {
-            "mission_sequence": case.trigger.mission_sequence,
-        },
+        "trigger": trigger_data,
         "fault": {
             "type": TRUSTED_FAULT_GPS_FIX_LOSS,
             "duration_seconds": case.fault.duration_seconds,

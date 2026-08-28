@@ -96,6 +96,43 @@ class ReadVehicleStateTests(unittest.TestCase):
         self.assertFalse(state.armed)
         self.assertEqual(state.mode, "STABILIZE")
 
+    def test_converts_global_position_vz_to_positive_up_climb_rate(self):
+        connection = FakeConnection(
+            messages_by_type={
+                "HEARTBEAT": [
+                    FakeMessage(
+                        base_mode=telemetry_module.MAV_MODE_FLAG_SAFETY_ARMED,
+                        custom_mode=4,
+                    )
+                ],
+                "GLOBAL_POSITION_INT": [
+                    FakeMessage(relative_alt=1000, vz=-250, lat=473977420, lon=85455940)
+                ],
+                "GPS_RAW_INT": [FakeMessage(fix_type=3, satellites_visible=7)],
+            },
+            mode_mapping={"GUIDED": 4},
+        )
+
+        state = telemetry_module.read_vehicle_state(connection, timeout_seconds=0.5)
+
+        self.assertEqual(2.5, state.climb_rate_mps)
+        self.assertAlmostEqual(47.397742, state.latitude_deg)
+        self.assertAlmostEqual(8.545594, state.longitude_deg)
+
+    def test_positive_down_vz_converts_to_negative_climb_rate(self):
+        connection = FakeConnection(
+            messages_by_type={
+                "HEARTBEAT": [FakeMessage(base_mode=0, custom_mode=0)],
+                "GLOBAL_POSITION_INT": [FakeMessage(relative_alt=1000, vz=125)],
+                "GPS_RAW_INT": [FakeMessage(fix_type=3, satellites_visible=7)],
+            },
+            mode_mapping={"STABILIZE": 0},
+        )
+
+        state = telemetry_module.read_vehicle_state(connection, timeout_seconds=0.5)
+
+        self.assertEqual(-1.25, state.climb_rate_mps)
+
     def test_timeout_identifies_missing_required_message(self):
         connection = FakeConnection(
             messages_by_type={
