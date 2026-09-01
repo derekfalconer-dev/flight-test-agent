@@ -214,6 +214,63 @@ class ScenarioLoadingTests(unittest.TestCase):
         ):
             scenario_module.load_scenario(path)
 
+    def test_repeated_gps_loss_yaml_loads_correctly(self):
+        scenario = scenario_module.load_scenario(
+            "scenarios/req_nav_001_repeated_gps_loss.yaml"
+        )
+
+        self.assertEqual("repeated_gps_loss", scenario.fault.type)
+        self.assertEqual(3, scenario.fault.count)
+        self.assertEqual(30.0, scenario.fault.recovery_interval_seconds)
+
+    def test_degraded_gps_recovery_yaml_loads_correctly(self):
+        scenario = scenario_module.load_scenario(
+            "scenarios/req_nav_001_degraded_gps_recovery.yaml"
+        )
+
+        self.assertEqual("degraded_gps_recovery", scenario.fault.type)
+        self.assertEqual(2, scenario.fault.degraded_fix_type)
+        self.assertEqual(5.0, scenario.fault.degraded_duration_seconds)
+
+    def test_missing_repeated_count_fails(self):
+        contents = VALID_SCENARIO.replace(
+            "fault:\n  type: gps_fix_loss\n  duration_seconds: 5.0\n  injected_fix_type: 1\n",
+            "fault:\n  type: repeated_gps_loss\n  duration_seconds: 5.0\n  recovery_interval_seconds: 30.0\n",
+        )
+        temporary_directory, path = write_temp_scenario(contents)
+        self.addCleanup(temporary_directory.cleanup)
+
+        with self.assertRaisesRegex(scenario_module.ScenarioValidationError, "count"):
+            scenario_module.load_scenario(path)
+
+    def test_missing_repeated_recovery_interval_fails(self):
+        contents = VALID_SCENARIO.replace(
+            "fault:\n  type: gps_fix_loss\n  duration_seconds: 5.0\n  injected_fix_type: 1\n",
+            "fault:\n  type: repeated_gps_loss\n  duration_seconds: 5.0\n  count: 3\n",
+        )
+        temporary_directory, path = write_temp_scenario(contents)
+        self.addCleanup(temporary_directory.cleanup)
+
+        with self.assertRaisesRegex(
+            scenario_module.ScenarioValidationError,
+            "recovery_interval_seconds",
+        ):
+            scenario_module.load_scenario(path)
+
+    def test_missing_degraded_duration_fails(self):
+        contents = VALID_SCENARIO.replace(
+            "fault:\n  type: gps_fix_loss\n  duration_seconds: 5.0\n  injected_fix_type: 1\n",
+            "fault:\n  type: degraded_gps_recovery\n  duration_seconds: 5.0\n  degraded_fix_type: 2\n",
+        )
+        temporary_directory, path = write_temp_scenario(contents)
+        self.addCleanup(temporary_directory.cleanup)
+
+        with self.assertRaisesRegex(
+            scenario_module.ScenarioValidationError,
+            "degraded_duration_seconds",
+        ):
+            scenario_module.load_scenario(path)
+
     def test_missing_acceptance_criterion_fails(self):
         contents = VALID_SCENARIO.replace(
             "  require_eventual_disarm: true\n",
@@ -272,6 +329,7 @@ class ScenarioExecutionTests(unittest.TestCase):
             *,
             outage_trigger_sequence=2,
             trigger_definition=None,
+            fault_definition=None,
             injected_fix_type=1.0,
             progress_callback=None,
         ):
@@ -283,6 +341,7 @@ class ScenarioExecutionTests(unittest.TestCase):
                     "takeoff_staging_altitude_m": takeoff_staging_altitude_m,
                     "timeout_seconds": timeout_seconds,
                     "outage_trigger_sequence": outage_trigger_sequence,
+                    "fault_definition": fault_definition,
                     "injected_fix_type": injected_fix_type,
                 }
             )
@@ -312,6 +371,7 @@ class ScenarioExecutionTests(unittest.TestCase):
                     "takeoff_staging_altitude_m": 4.0,
                     "timeout_seconds": 6.0,
                     "outage_trigger_sequence": 2,
+                    "fault_definition": scenario.fault,
                     "injected_fix_type": 1,
                 }
             ],

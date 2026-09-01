@@ -1,0 +1,26 @@
+requirement:
+  id: REQ-NAV-001
+  text: >
+    During an autonomous mission, a 5-second GPS loss must not cause
+    vehicle loss and the mission must resume after GPS restoration.
+
+mission:
+  path: scenarios/basic_auto_mission.waypoints
+
+trigger:
+  type: waypoint_transition
+  mission_sequence: 3
+
+fault:
+  type: repeated_gps_loss
+  duration_seconds: 5.0
+  count: 3
+  recovery_interval_seconds: 30.0
+
+acceptance:
+  gps_loss_fix_type_below: 3
+  gps_recovery_fix_type_at_least: 3
+  gps_recovery_satellites_greater_than: 0
+  require_remained_armed: true
+  require_mission_progress_after_recovery: true
+  require_eventual_disarm: true

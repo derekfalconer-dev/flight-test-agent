@@ -627,22 +627,188 @@ def _scenario_fault_duration(scenario: Any) -> Any:
     return _observed_attribute(fault, "duration_seconds")
 
 
-def _scenario_trigger_sequence(scenario: Any) -> Any:
-    """Return scenario trigger sequence when supplied."""
-    trigger = _observed_attribute(scenario, "trigger")
-    if trigger is _NOT_OBSERVED:
-        return _NOT_OBSERVED
+def _scenario_fault_value(scenario: Any, field_name: str, default: Any = _NOT_OBSERVED) -> Any:
+    """Return a scenario fault value or a deterministic default."""
+    fault = _observed_attribute(scenario, "fault")
+    if fault is _NOT_OBSERVED:
+        return default
 
-    return _observed_attribute(trigger, "mission_sequence")
+    value = _observed_attribute(fault, field_name)
+    return default if value is _NOT_OBSERVED else value
 
 
-def evaluate_req_nav_001(result: Any, scenario: Any = None) -> RequirementEvaluation:
-    """Evaluate REQ-NAV-001 from completed GPS-outage mission result data only."""
-    outage_result = _observed_attribute(result, "outage_result")
-    if outage_result is _NOT_OBSERVED:
-        outage_result = None
+def _repeated_gps_outage_criteria(outage_result: Any, scenario: Any) -> tuple[CriterionResult, ...]:
+    """Evaluate each repeated GPS outage event independently."""
+    events = _observed_attribute(outage_result, "events")
+    if events is _NOT_OBSERVED:
+        events = ()
 
-    criteria = (
+    requested_count = _scenario_fault_value(
+        scenario,
+        "count",
+        _observed_attribute(outage_result, "requested_count"),
+    )
+    completed_count = _observed_attribute(outage_result, "completed_count")
+    if completed_count is _NOT_OBSERVED:
+        completed_count = len(events)
+
+    criteria = [
+        CriterionResult(
+            "Repeated GPS outage count",
+            requested_count is not _NOT_OBSERVED
+            and int(completed_count) == int(requested_count),
+            f"completed={completed_count}, requested={requested_count}",
+            "completed outages == requested outages",
+        )
+    ]
+
+    required_duration = _scenario_fault_duration(scenario)
+    for index, event in enumerate(events, start=1):
+        loss = _gps_loss_criterion(event)
+        duration = _outage_duration_criterion(event, required_duration)
+        recovery = _gps_recovery_criterion(event)
+        criteria.append(
+            CriterionResult(
+                f"GPS outage {index}",
+                loss.passed and duration.passed and recovery.passed,
+                (
+                    f"loss {loss.observed}; duration {duration.observed}; "
+                    f"recovery {recovery.observed}"
+                ),
+                (
+                    f"{loss.expected}; {duration.expected}; "
+                    f"{recovery.expected}"
+                ),
+            )
+        )
+
+    return tuple(criteria)
+
+
+def _degraded_gps_recovery_criteria(
+    outage_result: Any,
+    scenario: Any,
+) -> tuple[CriterionResult, ...]:
+    """Evaluate trusted degraded GPS recovery evidence."""
+    loss_observation = _observed_attribute(outage_result, "loss_observation")
+    degraded_observation = _observed_attribute(outage_result, "degraded_observation")
+    final_recovery_observation = _observed_attribute(
+        outage_result,
+        "final_recovery_observation",
+    )
+
+    required_loss_duration = _scenario_fault_duration(scenario)
+    if required_loss_duration is _NOT_OBSERVED:
+        required_loss_duration = _observed_attribute(
+            outage_result,
+            "requested_loss_duration_seconds",
+        )
+
+    actual_loss_duration = _observed_attribute(
+        outage_result,
+        "actual_loss_duration_seconds",
+    )
+    requested_degraded_duration = _scenario_fault_value(
+        scenario,
+        "degraded_duration_seconds",
+        _observed_attribute(outage_result, "requested_degraded_duration_seconds"),
+    )
+    actual_degraded_duration = _observed_attribute(
+        outage_result,
+        "actual_degraded_duration_seconds",
+    )
+    expected_degraded_fix_type = _scenario_fault_value(
+        scenario,
+        "degraded_fix_type",
+        _observed_attribute(outage_result, "degraded_fix_type_parameter"),
+    )
+
+    loss_fix_type = _observed_attribute(loss_observation, "fix_type")
+    degraded_fix_type = _observed_attribute(degraded_observation, "fix_type")
+    final_fix_type = _observed_attribute(final_recovery_observation, "fix_type")
+    final_satellites = _observed_attribute(final_recovery_observation, "satellites_visible")
+
+    try:
+        loss_duration_passed = (
+            required_loss_duration is not _NOT_OBSERVED
+            and actual_loss_duration is not _NOT_OBSERVED
+            and float(actual_loss_duration) >= float(required_loss_duration)
+        )
+    except (TypeError, ValueError):
+        loss_duration_passed = False
+
+    try:
+        degraded_duration_passed = (
+            requested_degraded_duration is not _NOT_OBSERVED
+            and actual_degraded_duration is not _NOT_OBSERVED
+            and float(actual_degraded_duration) >= float(requested_degraded_duration)
+        )
+    except (TypeError, ValueError):
+        degraded_duration_passed = False
+
+    try:
+        degraded_phase_passed = (
+            degraded_fix_type is not _NOT_OBSERVED
+            and expected_degraded_fix_type is not _NOT_OBSERVED
+            and int(degraded_fix_type) == int(expected_degraded_fix_type)
+        )
+    except (TypeError, ValueError):
+        degraded_phase_passed = False
+
+    try:
+        final_recovery_passed = (
+            _observed_attribute(outage_result, "gps_restored") is True
+            and final_fix_type is not _NOT_OBSERVED
+            and final_satellites is not _NOT_OBSERVED
+            and int(final_fix_type) >= GPS_LOST_FIX_TYPE_THRESHOLD
+            and int(final_satellites) > 0
+        )
+    except (TypeError, ValueError):
+        final_recovery_passed = False
+
+    return (
+        CriterionResult(
+            "Initial GPS loss",
+            loss_fix_type is not _NOT_OBSERVED and int(loss_fix_type) < GPS_LOST_FIX_TYPE_THRESHOLD,
+            f"fix_type={loss_fix_type}",
+            f"fix_type < {GPS_LOST_FIX_TYPE_THRESHOLD}",
+        ),
+        CriterionResult(
+            "Initial GPS loss duration",
+            loss_duration_passed,
+            f"{actual_loss_duration} s",
+            f">= {required_loss_duration} s",
+        ),
+        CriterionResult(
+            "Degraded GPS recovery phase",
+            degraded_phase_passed,
+            f"fix_type={degraded_fix_type}",
+            f"fix_type == {expected_degraded_fix_type}",
+        ),
+        CriterionResult(
+            "Degraded GPS recovery duration",
+            degraded_duration_passed,
+            f"{actual_degraded_duration} s",
+            f">= {requested_degraded_duration} s",
+        ),
+        CriterionResult(
+            "Final GPS recovery",
+            final_recovery_passed,
+            f"fix_type={final_fix_type}, satellites={final_satellites}",
+            f"fix_type >= {GPS_LOST_FIX_TYPE_THRESHOLD} and satellites > 0",
+        ),
+    )
+
+
+def _fault_criteria(outage_result: Any, scenario: Any) -> tuple[CriterionResult, ...]:
+    """Evaluate GPS fault evidence according to the structured fault result type."""
+    if _observed_attribute(outage_result, "events") is not _NOT_OBSERVED:
+        return _repeated_gps_outage_criteria(outage_result, scenario)
+
+    if _observed_attribute(outage_result, "degraded_observation") is not _NOT_OBSERVED:
+        return _degraded_gps_recovery_criteria(outage_result, scenario)
+
+    return (
         _gps_loss_criterion(
             outage_result,
             int(
@@ -671,6 +837,26 @@ def evaluate_req_nav_001(result: Any, scenario: Any = None) -> RequirementEvalua
                 )
             ),
         ),
+    )
+
+
+def _scenario_trigger_sequence(scenario: Any) -> Any:
+    """Return scenario trigger sequence when supplied."""
+    trigger = _observed_attribute(scenario, "trigger")
+    if trigger is _NOT_OBSERVED:
+        return _NOT_OBSERVED
+
+    return _observed_attribute(trigger, "mission_sequence")
+
+
+def evaluate_req_nav_001(result: Any, scenario: Any = None) -> RequirementEvaluation:
+    """Evaluate REQ-NAV-001 from completed GPS-outage mission result data only."""
+    outage_result = _observed_attribute(result, "outage_result")
+    if outage_result is _NOT_OBSERVED:
+        outage_result = None
+
+    criteria = (
+        *_fault_criteria(outage_result, scenario),
         _vehicle_remained_controlled_criterion(
             result,
             bool(

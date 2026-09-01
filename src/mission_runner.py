@@ -26,9 +26,19 @@ except ModuleNotFoundError:
     )
 
 try:
-    from src.fault_injection import GpsOutageResult, inject_gps_outage
+    from src.fault_injection import (
+        GpsOutageResult,
+        inject_degraded_gps_recovery,
+        inject_gps_outage,
+        inject_repeated_gps_outage,
+    )
 except ModuleNotFoundError:
-    from fault_injection import GpsOutageResult, inject_gps_outage  # type: ignore[no-redef]
+    from fault_injection import (  # type: ignore[no-redef]
+        GpsOutageResult,
+        inject_degraded_gps_recovery,
+        inject_gps_outage,
+        inject_repeated_gps_outage,
+    )
 
 try:
     from src.metrics import evaluate_req_nav_001
@@ -159,7 +169,7 @@ class AutoMissionGpsOutageResult:
     """Minimal observation result from an AUTO mission with controlled GPS outage."""
 
     mission_item_count: int
-    outage_result: GpsOutageResult
+    outage_result: Any
     outage_trigger_sequence: int
     trigger_observation: Optional[TriggerObservation]
     recovery_progress_evidence: RecoveryProgressEvidence
@@ -1042,6 +1052,82 @@ def _observe_mission_progress_after_recovery(
             continue
 
 
+def execute_trusted_fault(
+    connection: Any,
+    fault_definition: Any,
+    timeout_seconds: float,
+    *,
+    outage_duration_seconds: float = 5.0,
+    injected_fix_type: float = 1.0,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> Any:
+    """Dispatch only explicitly trusted structured GPS fault primitives."""
+    fault_type = getattr(fault_definition, "type", "gps_fix_loss")
+
+    if fault_type == "gps_fix_loss":
+        duration_seconds = getattr(
+            fault_definition,
+            "duration_seconds",
+            outage_duration_seconds,
+        )
+        injected = getattr(fault_definition, "injected_fix_type", injected_fix_type)
+        return inject_gps_outage(
+            connection,
+            float(duration_seconds),
+            timeout_seconds,
+            injected_fix_type=float(injected if injected is not None else injected_fix_type),
+            progress_callback=progress_callback,
+        )
+
+    if fault_type == "repeated_gps_loss":
+        count = getattr(fault_definition, "count", None)
+        recovery_interval_seconds = getattr(
+            fault_definition,
+            "recovery_interval_seconds",
+            None,
+        )
+        if count is None:
+            raise ScenarioValidationError("repeated_gps_loss requires count.")
+        if recovery_interval_seconds is None:
+            raise ScenarioValidationError(
+                "repeated_gps_loss requires recovery_interval_seconds."
+            )
+
+        return inject_repeated_gps_outage(
+            connection,
+            float(getattr(fault_definition, "duration_seconds")),
+            int(count),
+            float(recovery_interval_seconds),
+            timeout_seconds,
+            progress_callback=progress_callback,
+        )
+
+    if fault_type == "degraded_gps_recovery":
+        degraded_fix_type = getattr(fault_definition, "degraded_fix_type", None)
+        degraded_duration_seconds = getattr(
+            fault_definition,
+            "degraded_duration_seconds",
+            None,
+        )
+        if degraded_fix_type is None:
+            raise ScenarioValidationError("degraded_gps_recovery requires degraded_fix_type.")
+        if degraded_duration_seconds is None:
+            raise ScenarioValidationError(
+                "degraded_gps_recovery requires degraded_duration_seconds."
+            )
+
+        return inject_degraded_gps_recovery(
+            connection,
+            float(getattr(fault_definition, "duration_seconds")),
+            int(degraded_fix_type),
+            float(degraded_duration_seconds),
+            timeout_seconds,
+            progress_callback=progress_callback,
+        )
+
+    raise ScenarioValidationError(f"Unsupported fault type: {fault_type}.")
+
+
 def execute_auto_mission_with_gps_outage(
     connection: Any,
     mission_path: str | Path,
@@ -1051,6 +1137,7 @@ def execute_auto_mission_with_gps_outage(
     *,
     outage_trigger_sequence: int = 2,
     trigger_definition: Optional[Any] = None,
+    fault_definition: Optional[Any] = None,
     injected_fix_type: float = 1.0,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> AutoMissionGpsOutageResult:
@@ -1071,6 +1158,11 @@ def execute_auto_mission_with_gps_outage(
         trigger_definition,
         outage_trigger_sequence,
     )
+    trusted_fault_definition = fault_definition or SimpleNamespace(
+        type="gps_fix_loss",
+        duration_seconds=outage_duration_seconds,
+        injected_fix_type=injected_fix_type,
+    )
     early_takeoff_phase = (
         isinstance(trigger, FlightPhaseTrigger)
         and trigger.phase in {"takeoff", "climb"}
@@ -1087,10 +1179,11 @@ def execute_auto_mission_with_gps_outage(
             outage_trigger_sequence,
             progress_callback,
         )
-        outage_result = inject_gps_outage(
+        outage_result = execute_trusted_fault(
             connection,
-            outage_duration_seconds,
+            trusted_fault_definition,
             timeout_seconds,
+            outage_duration_seconds=outage_duration_seconds,
             injected_fix_type=injected_fix_type,
             progress_callback=progress_callback,
         )
@@ -1114,10 +1207,11 @@ def execute_auto_mission_with_gps_outage(
             outage_trigger_sequence,
             progress_callback,
         )
-        outage_result = inject_gps_outage(
+        outage_result = execute_trusted_fault(
             connection,
-            outage_duration_seconds,
+            trusted_fault_definition,
             timeout_seconds,
+            outage_duration_seconds=outage_duration_seconds,
             injected_fix_type=injected_fix_type,
             progress_callback=progress_callback,
         )

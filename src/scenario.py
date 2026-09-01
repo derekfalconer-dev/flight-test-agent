@@ -12,7 +12,10 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only without PyYAML.
     yaml = None  # type: ignore[assignment]
 
 
-SUPPORTED_FAULT_TYPES = frozenset({"gps_fix_loss"})
+SUPPORTED_FAULT_TYPES = frozenset(
+    {"gps_fix_loss", "repeated_gps_loss", "degraded_gps_recovery"}
+)
+TRUSTED_DEGRADED_GPS_FIX_TYPES = frozenset({2})
 SUPPORTED_TRIGGER_TYPES = frozenset(
     {"mission_sequence", "flight_phase", "between_waypoints", "waypoint_transition"}
 )
@@ -48,7 +51,11 @@ class FaultDefinition:
 
     type: str
     duration_seconds: float
-    injected_fix_type: int
+    injected_fix_type: Optional[int] = None
+    count: Optional[int] = None
+    recovery_interval_seconds: Optional[float] = None
+    degraded_fix_type: Optional[int] = None
+    degraded_duration_seconds: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -194,11 +201,6 @@ def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
     _reject_unknown_fields(requirement, frozenset({"id", "text"}), "requirement")
     _reject_unknown_fields(mission, frozenset({"path"}), "mission")
     _reject_unknown_fields(
-        fault,
-        frozenset({"type", "duration_seconds", "injected_fix_type"}),
-        "fault",
-    )
-    _reject_unknown_fields(
         acceptance,
         frozenset(
             {
@@ -216,6 +218,26 @@ def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
     requirement_id = _required_string(requirement, "id", "requirement")
     requirement_text = _required_string(requirement, "text", "requirement")
     mission_path = _required_string(mission, "path", "mission")
+
+    fault_type = _required_string(fault, "type", "fault")
+    if fault_type not in SUPPORTED_FAULT_TYPES:
+        raise ScenarioValidationError(f"Unsupported fault type: {fault_type}.")
+
+    allowed_fault_fields_by_type = {
+        "gps_fix_loss": frozenset({"type", "duration_seconds", "injected_fix_type"}),
+        "repeated_gps_loss": frozenset(
+            {"type", "duration_seconds", "count", "recovery_interval_seconds"}
+        ),
+        "degraded_gps_recovery": frozenset(
+            {
+                "type",
+                "duration_seconds",
+                "degraded_fix_type",
+                "degraded_duration_seconds",
+            }
+        ),
+    }
+    _reject_unknown_fields(fault, allowed_fault_fields_by_type[fault_type], "fault")
 
     trigger_type = trigger.get("type", "mission_sequence")
     if not isinstance(trigger_type, str) or not trigger_type.strip():
@@ -267,17 +289,52 @@ def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
                 "trigger.progress_fraction must be between 0 and 1."
             )
 
-    fault_type = _required_string(fault, "type", "fault")
-    if fault_type not in SUPPORTED_FAULT_TYPES:
-        raise ScenarioValidationError(f"Unsupported fault type: {fault_type}.")
-
     duration_seconds = _required_float(fault, "duration_seconds", "fault")
     if duration_seconds <= 0:
         raise ScenarioValidationError("fault.duration_seconds must be greater than 0.")
 
-    injected_fix_type = _required_int(fault, "injected_fix_type", "fault")
-    if injected_fix_type < 0:
-        raise ScenarioValidationError("fault.injected_fix_type must be non-negative.")
+    injected_fix_type: Optional[int] = None
+    count: Optional[int] = None
+    recovery_interval_seconds: Optional[float] = None
+    degraded_fix_type: Optional[int] = None
+    degraded_duration_seconds: Optional[float] = None
+
+    if fault_type == "gps_fix_loss":
+        injected_fix_type = _required_int(fault, "injected_fix_type", "fault")
+        if injected_fix_type < 0:
+            raise ScenarioValidationError("fault.injected_fix_type must be non-negative.")
+
+    if fault_type == "repeated_gps_loss":
+        count = _required_int(fault, "count", "fault")
+        if count <= 0:
+            raise ScenarioValidationError("fault.count must be greater than 0.")
+
+        recovery_interval_seconds = _required_float(
+            fault,
+            "recovery_interval_seconds",
+            "fault",
+        )
+        if recovery_interval_seconds < 0:
+            raise ScenarioValidationError(
+                "fault.recovery_interval_seconds must be non-negative."
+            )
+
+    if fault_type == "degraded_gps_recovery":
+        degraded_fix_type = _required_int(fault, "degraded_fix_type", "fault")
+        if degraded_fix_type not in TRUSTED_DEGRADED_GPS_FIX_TYPES:
+            raise ScenarioValidationError(
+                "fault.degraded_fix_type must be a trusted degraded GPS fix type."
+            )
+
+        degraded_duration_seconds = _required_float(
+            fault,
+            "degraded_duration_seconds",
+            "fault",
+        )
+        if degraded_duration_seconds <= 0:
+            raise ScenarioValidationError(
+                "fault.degraded_duration_seconds must be greater than 0."
+            )
 
     gps_loss_fix_type_below = _required_int(
         acceptance,
@@ -325,6 +382,10 @@ def validate_scenario_data(data: Mapping[str, Any]) -> ScenarioDefinition:
             type=fault_type,
             duration_seconds=duration_seconds,
             injected_fix_type=injected_fix_type,
+            count=count,
+            recovery_interval_seconds=recovery_interval_seconds,
+            degraded_fix_type=degraded_fix_type,
+            degraded_duration_seconds=degraded_duration_seconds,
         ),
         acceptance=AcceptanceDefinition(
             gps_loss_fix_type_below=gps_loss_fix_type_below,
@@ -365,9 +426,6 @@ def execute_scenario(
     progress_callback: Optional[Any] = None,
 ) -> Any:
     """Execute a validated scenario using only explicitly trusted primitives."""
-    if scenario.fault.type != "gps_fix_loss":
-        raise ScenarioValidationError(f"Unsupported fault type: {scenario.fault.type}.")
-
     try:
         from src import mission_runner
     except ModuleNotFoundError:
@@ -381,6 +439,11 @@ def execute_scenario(
         timeout_seconds=timeout_seconds,
         outage_trigger_sequence=scenario.trigger.mission_sequence or 0,
         trigger_definition=scenario.trigger,
-        injected_fix_type=scenario.fault.injected_fix_type,
+        fault_definition=scenario.fault,
+        injected_fix_type=(
+            scenario.fault.injected_fix_type
+            if scenario.fault.injected_fix_type is not None
+            else 1
+        ),
         progress_callback=progress_callback,
     )

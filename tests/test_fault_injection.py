@@ -487,6 +487,164 @@ class FaultInjectionTests(unittest.TestCase):
             [1.0, 4.0],
         )
 
+    def test_repeated_gps_outage_runs_exact_count_and_preserves_events(self):
+        fake_time = FakeTime()
+        connection = FakeConnection(
+            {
+                "PARAM_VALUE": [
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=1.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=1.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=1.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                ],
+                "GPS_RAW_INT": [
+                    FakeMessage(fix_type=1, satellites_visible=0),
+                    FakeMessage(fix_type=6, satellites_visible=10),
+                    FakeMessage(fix_type=1, satellites_visible=0),
+                    FakeMessage(fix_type=6, satellites_visible=10),
+                    FakeMessage(fix_type=1, satellites_visible=0),
+                    FakeMessage(fix_type=6, satellites_visible=10),
+                ],
+            }
+        )
+
+        result = fault_injection.inject_repeated_gps_outage(
+            connection,
+            duration_seconds=5.0,
+            count=3,
+            recovery_interval_seconds=30.0,
+            timeout_seconds=1.0,
+            time_provider=fake_time,
+            sleeper=fake_time.sleep,
+        )
+
+        self.assertEqual(3, result.requested_count)
+        self.assertEqual(3, result.completed_count)
+        self.assertEqual(3, len(result.events))
+        self.assertEqual([5.0, 5.0, 5.0], [event.requested_duration_seconds for event in result.events])
+        self.assertEqual([1.0, 6.0, 1.0, 6.0, 1.0, 6.0], [call["param_value"] for call in connection.mav.param_set_calls])
+        self.assertEqual(175.0, fake_time.now)
+
+    def test_repeated_gps_outage_rejects_invalid_count_and_interval(self):
+        with self.assertRaisesRegex(ValueError, "count"):
+            fault_injection.inject_repeated_gps_outage(object(), 5.0, 0, 1.0)
+
+        with self.assertRaisesRegex(ValueError, "recovery_interval_seconds"):
+            fault_injection.inject_repeated_gps_outage(object(), 5.0, 1, -0.1)
+
+    def test_repeated_gps_outage_stops_after_event_failure(self):
+        calls = []
+        original = fault_injection.inject_gps_outage
+
+        def fake_inject(*args, **kwargs):
+            calls.append(len(calls) + 1)
+            if len(calls) == 2:
+                raise RuntimeError("event 2 failed")
+            return fault_injection.GpsOutageResult(
+                requested_duration_seconds=5.0,
+                original_fix_type_parameter=6.0,
+                injected_fix_type_parameter=1.0,
+                restored_fix_type_parameter=6.0,
+                observed_loss_fix_type=1,
+                observed_loss_satellites=0,
+                recovered_fix_type=6,
+                recovered_satellites=10,
+                gps_restored=True,
+                actual_outage_duration_seconds=5.0,
+            )
+
+        try:
+            fault_injection.inject_gps_outage = fake_inject
+            with self.assertRaisesRegex(RuntimeError, "event 2 failed"):
+                fault_injection.inject_repeated_gps_outage(
+                    object(),
+                    duration_seconds=5.0,
+                    count=3,
+                    recovery_interval_seconds=0.0,
+                )
+        finally:
+            fault_injection.inject_gps_outage = original
+
+        self.assertEqual([1, 2], calls)
+
+    def test_degraded_gps_recovery_runs_loss_degraded_and_final_recovery(self):
+        fake_time = FakeTime()
+        connection = FakeConnection(
+            {
+                "PARAM_VALUE": [
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=1.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=2.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                ],
+                "GPS_RAW_INT": [
+                    FakeMessage(fix_type=1, satellites_visible=0),
+                    FakeMessage(fix_type=2, satellites_visible=4),
+                    FakeMessage(fix_type=6, satellites_visible=10),
+                ],
+            }
+        )
+
+        result = fault_injection.inject_degraded_gps_recovery(
+            connection,
+            duration_seconds=5.0,
+            degraded_fix_type=2,
+            degraded_duration_seconds=5.0,
+            timeout_seconds=1.0,
+            time_provider=fake_time,
+            sleeper=fake_time.sleep,
+        )
+
+        self.assertEqual([1.0, 2.0, 6.0], [call["param_value"] for call in connection.mav.param_set_calls])
+        self.assertEqual(1, result.loss_observation.fix_type)
+        self.assertEqual(2, result.degraded_observation.fix_type)
+        self.assertEqual(6, result.final_recovery_observation.fix_type)
+        self.assertEqual(5.0, result.actual_loss_duration_seconds)
+        self.assertEqual(5.0, result.actual_degraded_duration_seconds)
+        self.assertTrue(result.gps_restored)
+
+    def test_degraded_gps_recovery_rejects_untrusted_fix_type_and_duration(self):
+        with self.assertRaisesRegex(ValueError, "degraded_fix_type"):
+            fault_injection.inject_degraded_gps_recovery(object(), 5.0, 3, 5.0)
+
+        with self.assertRaisesRegex(ValueError, "degraded_duration_seconds"):
+            fault_injection.inject_degraded_gps_recovery(object(), 5.0, 2, 0.0)
+
+    def test_degraded_gps_recovery_restores_original_on_degraded_stage_failure(self):
+        connection = FakeConnection(
+            {
+                "PARAM_VALUE": [
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=1.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=2.0),
+                    FakeMessage(param_id="SIM_GPS1_FIXTYPE", param_value=6.0),
+                ],
+                "GPS_RAW_INT": [
+                    FakeMessage(fix_type=1, satellites_visible=0),
+                ],
+            }
+        )
+
+        with self.assertRaisesRegex(
+            fault_injection.GpsTelemetryTimeoutError,
+            "Degraded GPS recovery",
+        ):
+            fault_injection.inject_degraded_gps_recovery(
+                connection,
+                duration_seconds=1.0,
+                degraded_fix_type=2,
+                degraded_duration_seconds=1.0,
+                timeout_seconds=1.0,
+                sleeper=lambda duration: None,
+            )
+
+        self.assertEqual([1.0, 2.0, 6.0], [call["param_value"] for call in connection.mav.param_set_calls])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -144,10 +145,52 @@ def unsupported_trigger_case_data(**overrides):
     return data
 
 
-def unsupported_fault_case_data(fault_type=campaign.PROPOSED_FAULT_REPEATED_GPS_LOSS, **overrides):
+def repeated_fault_case_data(**overrides):
+    data = unsupported_fault_case_data(
+        campaign.TRUSTED_FAULT_REPEATED_GPS_LOSS,
+        id="repeated-outage",
+        title="Repeated GPS outage",
+        rationale="Characterizes robustness to repeated outages.",
+    )
+    data["fault"] = {
+        "type": campaign.TRUSTED_FAULT_REPEATED_GPS_LOSS,
+        "duration_seconds": 5.0,
+        "injected_fix_type": None,
+        "count": 3,
+        "recovery_interval_seconds": 30.0,
+        "degraded_fix_type": None,
+        "degraded_duration_seconds": None,
+        "description": "Inject three GPS outages.",
+    }
+    data.update(overrides)
+    return data
+
+
+def degraded_fault_case_data(**overrides):
+    data = unsupported_fault_case_data(
+        campaign.TRUSTED_FAULT_DEGRADED_GPS_RECOVERY,
+        id="degraded-recovery",
+        title="Degraded GPS recovery",
+        rationale="Characterizes degraded GPS recovery behavior.",
+    )
+    data["fault"] = {
+        "type": campaign.TRUSTED_FAULT_DEGRADED_GPS_RECOVERY,
+        "duration_seconds": 5.0,
+        "injected_fix_type": None,
+        "count": None,
+        "recovery_interval_seconds": None,
+        "degraded_fix_type": 2,
+        "degraded_duration_seconds": 5.0,
+        "description": "Restore through a trusted degraded fix type.",
+    }
+    data.update(overrides)
+    return data
+
+
+def unsupported_fault_case_data(fault_type=campaign.PROPOSED_FAULT_STEADY_WIND, **overrides):
     data = {
-        "id": "repeated-outage",
-        "title": "Repeated GPS outage",
+        "id": "steady-wind",
+        "title": "Steady wind disturbance",
         "category": campaign.CHARACTERIZATION_CASE,
         "trigger": {
             "type": campaign.TRUSTED_TRIGGER_MISSION_SEQUENCE,
@@ -157,10 +200,10 @@ def unsupported_fault_case_data(fault_type=campaign.PROPOSED_FAULT_REPEATED_GPS_
         "fault": {
             "type": fault_type,
             "duration_seconds": 5.0,
-            "injected_fix_type": 1,
-            "count": 3,
-            "recovery_interval_seconds": 2.0,
-            "description": "Inject multiple GPS outages.",
+            "injected_fix_type": None,
+            "count": None,
+            "recovery_interval_seconds": None,
+            "description": "Apply an unsupported wind disturbance.",
         },
         "acceptance": {
             "capabilities": [
@@ -168,7 +211,7 @@ def unsupported_fault_case_data(fault_type=campaign.PROPOSED_FAULT_REPEATED_GPS_
                 campaign.ACCEPTANCE_GPS_RECOVERY,
             ]
         },
-        "rationale": "Characterizes robustness to repeated outages.",
+        "rationale": "Characterizes behavior under an unsupported fault concept.",
     }
     data.update(overrides)
     return data
@@ -186,6 +229,11 @@ class FakePlanner:
     def generate(self, requirement_id, requirement_text):
         self.calls.append((requirement_id, requirement_text))
         return self.campaign_definition
+
+
+class FailPlanner:
+    def generate(self, requirement_id, requirement_text):
+        raise AssertionError("provider must not be invoked when --input-json is used")
 
 
 class CampaignTests(unittest.TestCase):
@@ -248,7 +296,7 @@ class CampaignTests(unittest.TestCase):
                     },
                 ),
                 longer_duration_case_data(),
-                unsupported_fault_case_data(),
+                repeated_fault_case_data(),
                 direct_executable_case_data(
                     id="degraded-recovery",
                     title="Degraded GPS recovery",
@@ -269,6 +317,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(campaign.EXECUTABLE, all_cases[0].executable_status)
         self.assertEqual(campaign.EXECUTABLE, all_cases[1].executable_status)
         self.assertEqual(campaign.EXECUTABLE, all_cases[6].executable_status)
+        self.assertEqual(campaign.EXECUTABLE, all_cases[7].executable_status)
 
         blocked_case_ids = {
             case.case_id
@@ -281,7 +330,6 @@ class CampaignTests(unittest.TestCase):
                 "takeoff-climb-outage",
                 "landing-outage",
                 "rtl-outage",
-                "repeated-outage",
                 "degraded-recovery",
             },
             blocked_case_ids,
@@ -327,7 +375,7 @@ class CampaignTests(unittest.TestCase):
 
         case = result.characterization_cases[0]
         self.assertEqual(campaign.BLOCKED, case.executable_status)
-        self.assertEqual(("repeated_gps_loss fault",), case.missing_capabilities)
+        self.assertEqual(("steady_wind fault",), case.missing_capabilities)
 
     def test_unknown_acceptance_capability_is_blocked(self):
         data = direct_executable_case_data(
@@ -432,7 +480,7 @@ class CampaignTests(unittest.TestCase):
             model_data_with_cases(
                 unsupported_trigger_case_data(id="transition-a"),
                 unsupported_trigger_case_data(id="transition-b"),
-                unsupported_fault_case_data(id="repeated-a"),
+                unsupported_fault_case_data(id="wind-a"),
             ),
         )
 
@@ -442,8 +490,8 @@ class CampaignTests(unittest.TestCase):
             ("transition-a", "transition-b"),
             gaps["waypoint_transition mission_sequence"].case_ids,
         )
-        self.assertEqual(1, gaps["repeated_gps_loss fault"].count)
-        self.assertEqual(("repeated-a",), gaps["repeated_gps_loss fault"].case_ids)
+        self.assertEqual(1, gaps["steady_wind fault"].count)
+        self.assertEqual(("wind-a",), gaps["steady_wind fault"].case_ids)
 
     def test_executable_case_to_scenario_converts_only_executable_trusted_case(self):
         result = campaign.build_campaign_definition_from_model_data(
@@ -620,6 +668,138 @@ class CampaignTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 campaign.write_proposed_campaign(result, output_path)
 
+    def test_cli_input_json_generates_campaign_without_invoking_provider(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_path = Path(temp_dir) / "external_plan.json"
+            output_path = Path(temp_dir) / "gps_loss.proposed.yaml"
+            input_path.write_text(
+                json.dumps(model_data_with_cases(direct_executable_case_data())),
+                encoding="utf-8",
+            )
+
+            exit_code = campaign.main(
+                [
+                    "--requirement-id",
+                    REQUIREMENT_ID,
+                    "--requirement-text",
+                    REQUIREMENT_TEXT,
+                    "--input-json",
+                    str(input_path),
+                    "--output",
+                    str(output_path),
+                ],
+                planner=FailPlanner(),
+            )
+            written = yaml.safe_load(output_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(campaign.EXIT_CAMPAIGN_PROPOSED, exit_code)
+        self.assertEqual(
+            campaign.EXECUTABLE,
+            written["verification_cases"][0]["status"],
+        )
+        self.assertFalse(written["campaign"]["executed"])
+        self.assertTrue(written["campaign"]["human_review_required"])
+
+    def test_input_json_gps_case_is_locally_classified_executable(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_path = Path(temp_dir) / "external_plan.json"
+            input_path.write_text(
+                json.dumps(model_data_with_cases(direct_executable_case_data())),
+                encoding="utf-8",
+            )
+
+            result = campaign.build_campaign_definition_from_model_data(
+                REQUIREMENT_ID,
+                REQUIREMENT_TEXT,
+                campaign._load_model_data_from_input_json(input_path),
+            )
+
+        self.assertEqual(campaign.EXECUTABLE, result.verification_cases[0].executable_status)
+        self.assertEqual((), result.verification_cases[0].missing_capabilities)
+
+    def test_cli_input_json_invalid_json_returns_validation_failure(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_path = Path(temp_dir) / "invalid.json"
+            output_path = Path(temp_dir) / "gps_loss.proposed.yaml"
+            input_path.write_text("{not valid json", encoding="utf-8")
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                exit_code = campaign.main(
+                    [
+                        "--requirement-id",
+                        REQUIREMENT_ID,
+                        "--requirement-text",
+                        REQUIREMENT_TEXT,
+                        "--input-json",
+                        str(input_path),
+                        "--output",
+                        str(output_path),
+                    ],
+                    planner=FailPlanner(),
+                )
+
+        self.assertEqual(campaign.EXIT_INVALID_MODEL_OUTPUT, exit_code)
+        self.assertIn("validation failure", output.getvalue())
+        self.assertFalse(output_path.exists())
+
+    def test_cli_input_json_missing_file_returns_validation_failure(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_path = Path(temp_dir) / "missing.json"
+            output_path = Path(temp_dir) / "gps_loss.proposed.yaml"
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                exit_code = campaign.main(
+                    [
+                        "--requirement-id",
+                        REQUIREMENT_ID,
+                        "--requirement-text",
+                        REQUIREMENT_TEXT,
+                        "--input-json",
+                        str(input_path),
+                        "--output",
+                        str(output_path),
+                    ],
+                    planner=FailPlanner(),
+                )
+
+        self.assertEqual(campaign.EXIT_INVALID_MODEL_OUTPUT, exit_code)
+        self.assertIn("Could not read input JSON file", output.getvalue())
+        self.assertFalse(output_path.exists())
+
+    def test_cli_input_json_schema_invalid_proposal_is_rejected(self):
+        data = direct_executable_case_data()
+        data["execution_status"] = campaign.EXECUTABLE
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_path = Path(temp_dir) / "schema_invalid.json"
+            output_path = Path(temp_dir) / "gps_loss.proposed.yaml"
+            input_path.write_text(
+                json.dumps(model_data_with_cases(data)),
+                encoding="utf-8",
+            )
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                exit_code = campaign.main(
+                    [
+                        "--requirement-id",
+                        REQUIREMENT_ID,
+                        "--requirement-text",
+                        REQUIREMENT_TEXT,
+                        "--input-json",
+                        str(input_path),
+                        "--output",
+                        str(output_path),
+                    ],
+                    planner=FailPlanner(),
+                )
+
+        self.assertEqual(campaign.EXIT_INVALID_MODEL_OUTPUT, exit_code)
+        self.assertIn("Unsupported field", output.getvalue())
+        self.assertFalse(output_path.exists())
+
     def test_cli_generates_campaign_without_executing_scenarios(self):
         result = campaign.build_campaign_definition_from_model_data(
             REQUIREMENT_ID,
@@ -753,22 +933,23 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(campaign.EXECUTABLE, case.executable_status)
         self.assertEqual((), case.missing_capabilities)
 
-    def test_degraded_gps_recovery_fault_is_blocked(self):
+    def test_repeated_gps_loss_fault_is_executable(self):
         result = campaign.build_campaign_definition_from_model_data(
             REQUIREMENT_ID,
             REQUIREMENT_TEXT,
-            model_data_with_cases(
-                unsupported_fault_case_data(
-                    campaign.PROPOSED_FAULT_DEGRADED_GPS_RECOVERY,
-                    id="degraded-recovery",
-                )
-            ),
+            model_data_with_cases(repeated_fault_case_data()),
         )
 
-        self.assertEqual(
-            ("degraded_gps_recovery fault",),
-            result.characterization_cases[0].missing_capabilities,
+        self.assertEqual(campaign.EXECUTABLE, result.characterization_cases[0].executable_status)
+
+    def test_degraded_gps_recovery_fault_is_executable(self):
+        result = campaign.build_campaign_definition_from_model_data(
+            REQUIREMENT_ID,
+            REQUIREMENT_TEXT,
+            model_data_with_cases(degraded_fault_case_data()),
         )
+
+        self.assertEqual(campaign.EXECUTABLE, result.characterization_cases[0].executable_status)
 
     def test_steady_wind_fault_is_blocked(self):
         result = campaign.build_campaign_definition_from_model_data(
@@ -879,8 +1060,8 @@ class CampaignTests(unittest.TestCase):
             REQUIREMENT_ID,
             REQUIREMENT_TEXT,
             model_data_with_cases(
-                unsupported_fault_case_data(id="repeated-a"),
-                unsupported_fault_case_data(id="repeated-b"),
+                unsupported_fault_case_data(id="wind-a"),
+                unsupported_fault_case_data(id="wind-b"),
                 flight_phase_case_data("landing", id="landing-a"),
                 flight_phase_case_data("rtl", id="rtl-a"),
                 unsupported_trigger_case_data(id="transition-a"),
@@ -889,7 +1070,7 @@ class CampaignTests(unittest.TestCase):
 
         self.assertEqual(
             [
-                "repeated_gps_loss fault",
+                "steady_wind fault",
                 "waypoint_transition mission_sequence",
             ],
             [gap.capability for gap in result.capability_gaps],
@@ -1037,6 +1218,66 @@ class CampaignTests(unittest.TestCase):
                 )
 
                 self.assertEqual(expected_type, scenario_definition.trigger.type)
+
+    def test_executable_case_to_scenario_supports_new_fault_types(self):
+        for case_data, expected_type in (
+            (repeated_fault_case_data(), campaign.TRUSTED_FAULT_REPEATED_GPS_LOSS),
+            (degraded_fault_case_data(), campaign.TRUSTED_FAULT_DEGRADED_GPS_RECOVERY),
+        ):
+            with self.subTest(expected_type=expected_type):
+                result = campaign.build_campaign_definition_from_model_data(
+                    REQUIREMENT_ID,
+                    REQUIREMENT_TEXT,
+                    model_data_with_cases(case_data),
+                )
+
+                scenario_definition = campaign.executable_case_to_scenario(
+                    result.characterization_cases[0],
+                    REQUIREMENT_ID,
+                    REQUIREMENT_TEXT,
+                )
+
+                self.assertEqual(expected_type, scenario_definition.fault.type)
+
+    def test_planner_request_includes_trusted_mission_context(self):
+        class FakeResponse:
+            output_text = (
+                '{"test_cases": ['
+                '{"id": "transition", "title": "Transition", '
+                '"category": "characterization", '
+                '"trigger": {"type": "waypoint_transition", "mission_sequence": 3, '
+                '"from_sequence": null, "to_sequence": null, "progress_fraction": null, '
+                '"phase": null, "description": ""}, '
+                '"fault": {"type": "gps_fix_loss", "duration_seconds": 5, '
+                '"injected_fix_type": 1, "count": null, "recovery_interval_seconds": null, '
+                '"degraded_fix_type": null, "degraded_duration_seconds": null, '
+                '"description": ""}, '
+                '"acceptance": {"capabilities": ["gps_loss_observed", "gps_recovery"]}, '
+                '"rationale": "transition"}]}'
+            )
+
+        class FakeResponses:
+            def __init__(self):
+                self.created_requests = []
+
+            def create(self, **kwargs):
+                self.created_requests.append(kwargs)
+                return FakeResponse()
+
+        class FakeClient:
+            def __init__(self, api_key):
+                self.responses = FakeResponses()
+
+        planner = campaign.OpenAICampaignPlanner(
+            api_key="test-key",
+            client_factory=lambda api_key: FakeClient(api_key),
+        )
+        result = planner.generate(REQUIREMENT_ID, REQUIREMENT_TEXT)
+        request = planner._client.responses.created_requests[0]
+
+        self.assertIn("seq 3: waypoint", request["input"][1]["content"])
+        self.assertEqual(campaign.EXECUTABLE, result.characterization_cases[0].executable_status)
+        self.assertEqual(3, result.characterization_cases[0].trigger.mission_sequence)
 
     def test_maximum_campaign_size_is_enforced(self):
         cases = [

@@ -47,6 +47,34 @@ def make_recovery_evidence(**overrides):
     return SimpleNamespace(**values)
 
 
+def make_repeated_outage_result(count=3):
+    """Create deterministic repeated GPS outage evidence."""
+    return SimpleNamespace(
+        events=tuple(make_outage_result() for _ in range(count)),
+        requested_count=count,
+        completed_count=count,
+        recovery_interval_seconds=30.0,
+    )
+
+
+def make_degraded_outage_result():
+    """Create deterministic degraded GPS recovery evidence."""
+    return SimpleNamespace(
+        original_fix_type_parameter=6.0,
+        injected_fix_type_parameter=1.0,
+        restored_fix_type_parameter=6.0,
+        loss_observation=SimpleNamespace(fix_type=1, satellites_visible=0),
+        degraded_observation=SimpleNamespace(fix_type=2, satellites_visible=4),
+        final_recovery_observation=SimpleNamespace(fix_type=6, satellites_visible=10),
+        requested_loss_duration_seconds=5.0,
+        actual_loss_duration_seconds=5.0,
+        degraded_fix_type_parameter=2.0,
+        requested_degraded_duration_seconds=5.0,
+        actual_degraded_duration_seconds=5.0,
+        gps_restored=True,
+    )
+
+
 def make_result(**overrides):
     """Create a deterministic synthetic AUTO mission GPS outage result."""
     outage_result = overrides.pop("outage_result", make_outage_result())
@@ -174,6 +202,60 @@ class ReqNav001EvaluationTests(unittest.TestCase):
 
         self.assertFalse(evaluation.passed)
         self.assertFalse(criterion_by_name(evaluation, "Safe completion").passed)
+
+    def test_repeated_gps_loss_evaluates_each_event(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(outage_result=make_repeated_outage_result())
+        )
+
+        self.assertTrue(evaluation.passed)
+        self.assertTrue(criterion_by_name(evaluation, "Repeated GPS outage count").passed)
+        self.assertTrue(criterion_by_name(evaluation, "GPS outage 1").passed)
+        self.assertTrue(criterion_by_name(evaluation, "GPS outage 2").passed)
+        self.assertTrue(criterion_by_name(evaluation, "GPS outage 3").passed)
+        self.assertIn("GPS outage 3: PASS", evaluation.summary)
+
+    def test_repeated_gps_loss_fails_when_any_event_fails(self):
+        repeated = SimpleNamespace(
+            events=(
+                make_outage_result(),
+                make_outage_result(observed_loss_fix_type=3),
+                make_outage_result(),
+            ),
+            requested_count=3,
+            completed_count=3,
+            recovery_interval_seconds=30.0,
+        )
+
+        evaluation = metrics.evaluate_req_nav_001(make_result(outage_result=repeated))
+
+        self.assertFalse(evaluation.passed)
+        self.assertFalse(criterion_by_name(evaluation, "GPS outage 2").passed)
+
+    def test_degraded_gps_recovery_evidence_passes(self):
+        evaluation = metrics.evaluate_req_nav_001(
+            make_result(outage_result=make_degraded_outage_result())
+        )
+
+        self.assertTrue(evaluation.passed)
+        self.assertTrue(criterion_by_name(evaluation, "Initial GPS loss").passed)
+        self.assertTrue(criterion_by_name(evaluation, "Initial GPS loss duration").passed)
+        self.assertTrue(criterion_by_name(evaluation, "Degraded GPS recovery phase").passed)
+        self.assertTrue(
+            criterion_by_name(evaluation, "Degraded GPS recovery duration").passed
+        )
+        self.assertTrue(criterion_by_name(evaluation, "Final GPS recovery").passed)
+
+    def test_degraded_gps_recovery_fails_without_degraded_interval(self):
+        degraded = make_degraded_outage_result()
+        degraded.actual_degraded_duration_seconds = 4.0
+
+        evaluation = metrics.evaluate_req_nav_001(make_result(outage_result=degraded))
+
+        self.assertFalse(evaluation.passed)
+        self.assertFalse(
+            criterion_by_name(evaluation, "Degraded GPS recovery duration").passed
+        )
 
     def test_missing_or_empty_post_recovery_progress_fails(self):
         evaluation = metrics.evaluate_req_nav_001(

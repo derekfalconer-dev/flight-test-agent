@@ -36,11 +36,15 @@ VERIFICATION_CASE = "verification"
 CHARACTERIZATION_CASE = "characterization"
 
 DEFAULT_INJECTED_FIX_TYPE = 1
+DEFAULT_DEGRADED_GPS_RECOVERY_FIX_TYPE = 2
+TRUSTED_DEGRADED_GPS_FIX_TYPES = frozenset({DEFAULT_DEGRADED_GPS_RECOVERY_FIX_TYPE})
 DEFAULT_GPS_LOSS_FIX_TYPE_BELOW = 3
 DEFAULT_GPS_RECOVERY_FIX_TYPE_AT_LEAST = 3
 DEFAULT_GPS_RECOVERY_SATELLITES_GREATER_THAN = 0
 
 TRUSTED_FAULT_GPS_FIX_LOSS = "gps_fix_loss"
+TRUSTED_FAULT_REPEATED_GPS_LOSS = "repeated_gps_loss"
+TRUSTED_FAULT_DEGRADED_GPS_RECOVERY = "degraded_gps_recovery"
 TRUSTED_TRIGGER_MISSION_SEQUENCE = "mission_sequence"
 
 PROPOSED_TRIGGER_BETWEEN_WAYPOINTS = "between_waypoints"
@@ -105,6 +109,8 @@ class FaultProposal:
     injected_fix_type: Optional[int] = None
     count: Optional[int] = None
     recovery_interval_seconds: Optional[float] = None
+    degraded_fix_type: Optional[int] = None
+    degraded_duration_seconds: Optional[float] = None
     description: str = ""
 
 
@@ -193,7 +199,13 @@ class CampaignPlanner(Protocol):
 
 
 DEFAULT_CAPABILITY_REGISTRY = CapabilityRegistry(
-    faults=frozenset({TRUSTED_FAULT_GPS_FIX_LOSS}),
+    faults=frozenset(
+        {
+            TRUSTED_FAULT_GPS_FIX_LOSS,
+            TRUSTED_FAULT_REPEATED_GPS_LOSS,
+            TRUSTED_FAULT_DEGRADED_GPS_RECOVERY,
+        }
+    ),
     triggers=frozenset(
         {
             TRUSTED_TRIGGER_MISSION_SEQUENCE,
@@ -307,6 +319,8 @@ MODEL_RESPONSE_SCHEMA: dict[str, Any] = {
                             "injected_fix_type",
                             "count",
                             "recovery_interval_seconds",
+                            "degraded_fix_type",
+                            "degraded_duration_seconds",
                             "description",
                         ],
                         "properties": {
@@ -330,6 +344,18 @@ MODEL_RESPONSE_SCHEMA: dict[str, Any] = {
                                 ]
                             },
                             "recovery_interval_seconds": {
+                                "anyOf": [
+                                    {"type": "number", "minimum": 0},
+                                    {"type": "null"},
+                                ]
+                            },
+                            "degraded_fix_type": {
+                                "anyOf": [
+                                    {"type": "integer", "enum": [2]},
+                                    {"type": "null"},
+                                ]
+                            },
+                            "degraded_duration_seconds": {
                                 "anyOf": [
                                     {"type": "number", "exclusiveMinimum": 0},
                                     {"type": "null"},
@@ -414,12 +440,17 @@ Verification cases must directly preserve requirement values such as a specified
 durations, phases, transitions, repeated outages, or degraded recovery, but must
 remain categorized as characterization.
 
-Current trusted executable capabilities are intentionally narrow:
+Current trusted executable capabilities are intentionally bounded:
 faults:
 - {TRUSTED_FAULT_GPS_FIX_LOSS}
+- {TRUSTED_FAULT_REPEATED_GPS_LOSS}
+- {TRUSTED_FAULT_DEGRADED_GPS_RECOVERY}
 
 triggers:
 - {TRUSTED_TRIGGER_MISSION_SEQUENCE}
+- {PROPOSED_TRIGGER_FLIGHT_PHASE}
+- {PROPOSED_TRIGGER_BETWEEN_WAYPOINTS}
+- {PROPOSED_TRIGGER_WAYPOINT_TRANSITION}
 
 acceptance capabilities:
 - {ACCEPTANCE_GPS_LOSS_OBSERVED}
@@ -427,6 +458,19 @@ acceptance capabilities:
 - {ACCEPTANCE_REMAINED_ARMED}
 - {ACCEPTANCE_MISSION_PROGRESS_AFTER_RECOVERY}
 - {ACCEPTANCE_EVENTUAL_DISARM}
+
+Trusted mission context for selecting structured trigger fields:
+- seq 0: home
+- seq 1: takeoff
+- seq 2: waypoint
+- seq 3: waypoint
+- seq 4: waypoint
+- seq 5: RTL
+
+For waypoint_transition, you MUST provide a concrete mission_sequence from the
+trusted mission above. The mission_sequence represents entering the new waypoint;
+prefer mission_sequence=3 for a mid-mission waypoint transition example. If you
+cannot choose a concrete trusted transition, do not use waypoint_transition.
 
 Do not invent simulator handlers, MAVLink commands, shell commands, code,
 missions, or execution logic.
@@ -459,6 +503,8 @@ _ALLOWED_FAULT_FIELDS = frozenset(
         "injected_fix_type",
         "count",
         "recovery_interval_seconds",
+        "degraded_fix_type",
+        "degraded_duration_seconds",
         "description",
     }
 )
@@ -512,6 +558,32 @@ def _optional_non_negative_int(value: Any, field_name: str) -> Optional[int]:
         raise CampaignModelOutputValidationError(f"{field_name} must be non-negative.")
 
     return value
+
+
+def _optional_non_negative_float(value: Any, field_name: str) -> Optional[float]:
+    """Validate an optional non-negative number from untrusted model data."""
+    if value is None:
+        return None
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CampaignModelOutputValidationError(f"{field_name} must be numeric.")
+
+    result = float(value)
+    if result < 0:
+        raise CampaignModelOutputValidationError(
+            f"{field_name} must be non-negative."
+        )
+
+    return result
+
+
+def _optional_positive_int(value: Any, field_name: str) -> Optional[int]:
+    """Validate an optional positive integer from untrusted model data."""
+    result = _optional_non_negative_int(value, field_name)
+    if result is not None and result <= 0:
+        raise CampaignModelOutputValidationError(f"{field_name} must be greater than 0.")
+
+    return result
 
 
 def _optional_positive_float(value: Any, field_name: str) -> Optional[float]:
@@ -608,6 +680,19 @@ def _loads_model_json(response_text: str) -> Mapping[str, Any]:
     return loaded
 
 
+def _load_model_data_from_input_json(path: str | Path) -> Mapping[str, Any]:
+    """Load externally generated advisory model JSON without provider access."""
+    input_path = Path(path)
+    try:
+        response_text = input_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CampaignModelOutputValidationError(
+            f"Could not read input JSON file {input_path}: {exc}"
+        ) from exc
+
+    return _loads_model_json(response_text)
+
+
 @lru_cache(maxsize=8)
 def _mission_sequences(mission_path: str) -> frozenset[int]:
     """Return sequence numbers present in a QGC WPL mission file."""
@@ -702,6 +787,20 @@ def _case_missing_capabilities(
     elif case.fault.type == TRUSTED_FAULT_GPS_FIX_LOSS:
         if case.fault.duration_seconds is None:
             missing.append("gps_fix_loss duration_seconds")
+    elif case.fault.type == TRUSTED_FAULT_REPEATED_GPS_LOSS:
+        if case.fault.duration_seconds is None:
+            missing.append("repeated_gps_loss duration_seconds")
+        if case.fault.count is None:
+            missing.append("repeated_gps_loss count")
+        if case.fault.recovery_interval_seconds is None:
+            missing.append("repeated_gps_loss recovery_interval_seconds")
+    elif case.fault.type == TRUSTED_FAULT_DEGRADED_GPS_RECOVERY:
+        if case.fault.duration_seconds is None:
+            missing.append("degraded_gps_recovery duration_seconds")
+        if case.fault.degraded_fix_type not in TRUSTED_DEGRADED_GPS_FIX_TYPES:
+            missing.append("degraded_gps_recovery degraded_fix_type")
+        if case.fault.degraded_duration_seconds is None:
+            missing.append("degraded_gps_recovery degraded_duration_seconds")
 
     if not case.acceptance_capabilities:
         missing.append("trusted acceptance capability")
@@ -815,13 +914,21 @@ def _fault_from_model_data(data: Any, field_name: str) -> FaultProposal:
             mapping.get("injected_fix_type"),
             f"{field_name}.injected_fix_type",
         ),
-        count=_optional_non_negative_int(
+        count=_optional_positive_int(
             mapping.get("count"),
             f"{field_name}.count",
         ),
-        recovery_interval_seconds=_optional_positive_float(
+        recovery_interval_seconds=_optional_non_negative_float(
             mapping.get("recovery_interval_seconds"),
             f"{field_name}.recovery_interval_seconds",
+        ),
+        degraded_fix_type=_optional_non_negative_int(
+            mapping.get("degraded_fix_type"),
+            f"{field_name}.degraded_fix_type",
+        ),
+        degraded_duration_seconds=_optional_positive_float(
+            mapping.get("degraded_duration_seconds"),
+            f"{field_name}.degraded_duration_seconds",
         ),
         description=_optional_string(
             mapping.get("description"),
@@ -992,17 +1099,50 @@ def executable_case_to_scenario(
     else:
         raise ValueError(f"Unsupported executable trigger type: {case.trigger.type}.")
 
-    if case.fault.type != TRUSTED_FAULT_GPS_FIX_LOSS:
-        raise ValueError("Only gps_fix_loss fault cases can become scenarios.")
-
     if case.fault.duration_seconds is None:
-        raise ValueError("Executable gps_fix_loss cases require duration_seconds.")
+        raise ValueError("Executable GPS fault cases require duration_seconds.")
 
-    injected_fix_type = (
-        case.fault.injected_fix_type
-        if case.fault.injected_fix_type is not None
-        else DEFAULT_INJECTED_FIX_TYPE
-    )
+    if case.fault.type == TRUSTED_FAULT_GPS_FIX_LOSS:
+        injected_fix_type = (
+            case.fault.injected_fix_type
+            if case.fault.injected_fix_type is not None
+            else DEFAULT_INJECTED_FIX_TYPE
+        )
+        fault_data = {
+            "type": TRUSTED_FAULT_GPS_FIX_LOSS,
+            "duration_seconds": case.fault.duration_seconds,
+            "injected_fix_type": injected_fix_type,
+        }
+    elif case.fault.type == TRUSTED_FAULT_REPEATED_GPS_LOSS:
+        if case.fault.count is None:
+            raise ValueError("Executable repeated_gps_loss cases require count.")
+        if case.fault.recovery_interval_seconds is None:
+            raise ValueError(
+                "Executable repeated_gps_loss cases require recovery_interval_seconds."
+            )
+        fault_data = {
+            "type": TRUSTED_FAULT_REPEATED_GPS_LOSS,
+            "duration_seconds": case.fault.duration_seconds,
+            "count": case.fault.count,
+            "recovery_interval_seconds": case.fault.recovery_interval_seconds,
+        }
+    elif case.fault.type == TRUSTED_FAULT_DEGRADED_GPS_RECOVERY:
+        if case.fault.degraded_fix_type is None:
+            raise ValueError(
+                "Executable degraded_gps_recovery cases require degraded_fix_type."
+            )
+        if case.fault.degraded_duration_seconds is None:
+            raise ValueError(
+                "Executable degraded_gps_recovery cases require degraded_duration_seconds."
+            )
+        fault_data = {
+            "type": TRUSTED_FAULT_DEGRADED_GPS_RECOVERY,
+            "duration_seconds": case.fault.duration_seconds,
+            "degraded_fix_type": case.fault.degraded_fix_type,
+            "degraded_duration_seconds": case.fault.degraded_duration_seconds,
+        }
+    else:
+        raise ValueError(f"Unsupported executable fault type: {case.fault.type}.")
 
     acceptance_capabilities = set(case.acceptance_capabilities)
     scenario_data = {
@@ -1014,11 +1154,7 @@ def executable_case_to_scenario(
             "path": mission_path,
         },
         "trigger": trigger_data,
-        "fault": {
-            "type": TRUSTED_FAULT_GPS_FIX_LOSS,
-            "duration_seconds": case.fault.duration_seconds,
-            "injected_fix_type": injected_fix_type,
-        },
+        "fault": fault_data,
         "acceptance": {
             "gps_loss_fix_type_below": DEFAULT_GPS_LOSS_FIX_TYPE_BELOW,
             "gps_recovery_fix_type_at_least": (
@@ -1073,6 +1209,8 @@ def _fault_to_review_mapping(fault: FaultProposal) -> dict[str, Any]:
             "injected_fix_type": fault.injected_fix_type,
             "count": count,
             "recovery_interval_seconds": fault.recovery_interval_seconds,
+            "degraded_fix_type": fault.degraded_fix_type,
+            "degraded_duration_seconds": fault.degraded_duration_seconds,
         }
     )
 
@@ -1177,6 +1315,7 @@ def _dump_campaign_review_yaml(review_mapping: Mapping[str, Any]) -> str:
         allow_unicode=True,
         width=96,
     )
+
     return _separate_campaign_review_yaml(yaml_text)
 
 
@@ -1234,7 +1373,14 @@ class OpenAICampaignPlanner:
         """Generate a campaign proposal using OpenAI structured output."""
         user_input = (
             f"Requirement ID: {requirement_id}\n\n"
-            f"Requirement text:\n{requirement_text}"
+            f"Requirement text:\n{requirement_text}\n\n"
+            "Trusted mission summary:\n"
+            "seq 0: home\n"
+            "seq 1: takeoff\n"
+            "seq 2: waypoint\n"
+            "seq 3: waypoint\n"
+            "seq 4: waypoint\n"
+            "seq 5: RTL"
         )
 
         try:
@@ -1276,6 +1422,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--requirement-text", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--model", default=None)
+    parser.add_argument(
+        "--input-json",
+        default=None,
+        help=(
+            "Read an externally generated advisory campaign JSON proposal from PATH "
+            "instead of calling a provider."
+        ),
+    )
     parser.add_argument("--overwrite", action="store_true")
     return parser
 
@@ -1309,6 +1463,10 @@ def format_fault(fault: FaultProposal) -> str:
         parts.append(f"count = {fault.count}")
     if fault.recovery_interval_seconds is not None:
         parts.append(f"recovery interval = {fault.recovery_interval_seconds} s")
+    if fault.degraded_fix_type is not None:
+        parts.append(f"degraded fix type = {fault.degraded_fix_type}")
+    if fault.degraded_duration_seconds is not None:
+        parts.append(f"degraded recovery = {fault.degraded_duration_seconds} s")
     return ", ".join(parts)
 
 
@@ -1385,8 +1543,16 @@ def main(
     args = _build_parser().parse_args(argv)
 
     try:
-        active_planner = planner or OpenAICampaignPlanner(model=args.model)
-        campaign = active_planner.generate(args.requirement_id, args.requirement_text)
+        if args.input_json is not None:
+            campaign = build_campaign_definition_from_model_data(
+                args.requirement_id,
+                args.requirement_text,
+                _load_model_data_from_input_json(args.input_json),
+            )
+        else:
+            active_planner = planner or OpenAICampaignPlanner(model=args.model)
+            campaign = active_planner.generate(args.requirement_id, args.requirement_text)
+
         write_proposed_campaign(campaign, args.output, overwrite=args.overwrite)
         _print_campaign_summary(campaign, args.output)
         return EXIT_CAMPAIGN_PROPOSED

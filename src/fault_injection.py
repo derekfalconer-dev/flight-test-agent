@@ -9,6 +9,8 @@ from typing import Any, Callable, Optional
 
 SIM_GPS_FIXTYPE_PARAMETER = "SIM_GPS1_FIXTYPE"
 SIM_GPS_LOSS_FIXTYPE = 1.0
+SIM_GPS_DEGRADED_FIXTYPE = 2.0
+TRUSTED_DEGRADED_GPS_FIX_TYPES = frozenset({int(SIM_GPS_DEGRADED_FIXTYPE)})
 MAV_PARAM_TYPE_REAL32 = 9
 DEFAULT_PARAMETER_TIMEOUT_SECONDS = 10.0
 GPS_LOST_FIX_TYPE_THRESHOLD = 3
@@ -44,6 +46,34 @@ class GpsOutageResult:
     recovered_satellites: int
     gps_restored: bool
     actual_outage_duration_seconds: float
+
+
+@dataclass(frozen=True)
+class RepeatedGpsOutageResult:
+    """Evidence from a trusted repeated GPS outage sequence."""
+
+    events: tuple[GpsOutageResult, ...]
+    requested_count: int
+    completed_count: int
+    recovery_interval_seconds: float
+
+
+@dataclass(frozen=True)
+class DegradedGpsRecoveryResult:
+    """Evidence from a trusted staged degraded GPS recovery profile."""
+
+    original_fix_type_parameter: float
+    injected_fix_type_parameter: float
+    restored_fix_type_parameter: float
+    loss_observation: GpsTelemetryObservation
+    degraded_observation: GpsTelemetryObservation
+    final_recovery_observation: GpsTelemetryObservation
+    requested_loss_duration_seconds: float
+    actual_loss_duration_seconds: float
+    degraded_fix_type_parameter: float
+    requested_degraded_duration_seconds: float
+    actual_degraded_duration_seconds: float
+    gps_restored: bool
 
 
 def _deadline(timeout_seconds: float, *, time_provider: Any = time) -> float:
@@ -236,17 +266,18 @@ def disable_simulated_gps(
     connection: Any,
     timeout_seconds: float = DEFAULT_PARAMETER_TIMEOUT_SECONDS,
     *,
+    fix_type_parameter: float = SIM_GPS_LOSS_FIXTYPE,
     progress_callback: Optional[Callable[[str], None]] = None,
     time_provider: Any = time,
 ) -> None:
-    """Degrade SITL GPS by forcing SIM_GPS1_FIXTYPE to the loss value."""
+    """Degrade SITL GPS by forcing SIM_GPS1_FIXTYPE to the requested loss value."""
     if progress_callback is not None:
-        progress_callback(f"Injecting GPS fix type: {SIM_GPS_LOSS_FIXTYPE:g}")
+        progress_callback(f"Injecting GPS fix type: {fix_type_parameter:g}")
 
     set_sim_parameter(
         connection,
         SIM_GPS_FIXTYPE_PARAMETER,
-        SIM_GPS_LOSS_FIXTYPE,
+        fix_type_parameter,
         timeout_seconds,
         time_provider=time_provider,
     )
@@ -365,11 +396,246 @@ def wait_for_gps_recovery(
             return observation
 
 
+def wait_for_degraded_gps_recovery(
+    connection: Any,
+    degraded_fix_type: int,
+    timeout_seconds: float = DEFAULT_PARAMETER_TIMEOUT_SECONDS,
+    *,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    time_provider: Any = time,
+) -> GpsTelemetryObservation:
+    """Wait until GPS_RAW_INT telemetry confirms the trusted degraded fix type."""
+    if degraded_fix_type not in TRUSTED_DEGRADED_GPS_FIX_TYPES:
+        raise ValueError("degraded_fix_type must be a trusted degraded GPS fix type.")
+
+    timeout_message = (
+        f"Degraded GPS recovery fix_type={degraded_fix_type} was not observed "
+        f"within {timeout_seconds:g} seconds."
+    )
+    deadline = _deadline(timeout_seconds, time_provider=time_provider)
+
+    while True:
+        remaining = deadline - time_provider.monotonic()
+        if remaining <= 0:
+            raise GpsTelemetryTimeoutError(timeout_message)
+
+        message = connection.recv_match(
+            type="GPS_RAW_INT",
+            blocking=True,
+            timeout=remaining,
+        )
+        if message is None:
+            raise GpsTelemetryTimeoutError(timeout_message)
+
+        observation = _gps_observation(message)
+        if observation.fix_type == degraded_fix_type:
+            if progress_callback is not None:
+                progress_callback(
+                    f"Degraded GPS recovery confirmed: fix_type={observation.fix_type}, "
+                    f"satellites={observation.satellites_visible}"
+                )
+            return observation
+
+
+def _sleep_until(
+    deadline: float,
+    *,
+    time_provider: Any = time,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> None:
+    """Sleep in a bounded loop until the supplied monotonic deadline."""
+    while time_provider.monotonic() < deadline:
+        sleeper(max(0.0, deadline - time_provider.monotonic()))
+
+
+def inject_repeated_gps_outage(
+    connection: Any,
+    duration_seconds: float,
+    count: int,
+    recovery_interval_seconds: float,
+    timeout_seconds: float = DEFAULT_PARAMETER_TIMEOUT_SECONDS,
+    *,
+    injected_fix_type: float = SIM_GPS_LOSS_FIXTYPE,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    time_provider: Any = time,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> RepeatedGpsOutageResult:
+    """Execute a trusted sequence of fully restored GPS outages."""
+    if duration_seconds <= 0:
+        raise ValueError("duration_seconds must be greater than 0.")
+    if count <= 0:
+        raise ValueError("count must be greater than 0.")
+    if recovery_interval_seconds < 0:
+        raise ValueError("recovery_interval_seconds must be non-negative.")
+
+    events: list[GpsOutageResult] = []
+    for index in range(count):
+        if progress_callback is not None:
+            progress_callback(f"Starting GPS outage {index + 1} of {count}")
+
+        event = inject_gps_outage(
+            connection,
+            duration_seconds,
+            timeout_seconds,
+            injected_fix_type=injected_fix_type,
+            progress_callback=progress_callback,
+            time_provider=time_provider,
+            sleeper=sleeper,
+        )
+        events.append(event)
+
+        if index < count - 1 and recovery_interval_seconds > 0:
+            if progress_callback is not None:
+                progress_callback(
+                    f"Holding recovered GPS for {recovery_interval_seconds:.1f} seconds"
+                )
+            _sleep_until(
+                time_provider.monotonic() + recovery_interval_seconds,
+                time_provider=time_provider,
+                sleeper=sleeper,
+            )
+
+    return RepeatedGpsOutageResult(
+        events=tuple(events),
+        requested_count=count,
+        completed_count=len(events),
+        recovery_interval_seconds=float(recovery_interval_seconds),
+    )
+
+
+def inject_degraded_gps_recovery(
+    connection: Any,
+    duration_seconds: float,
+    degraded_fix_type: int,
+    degraded_duration_seconds: float,
+    timeout_seconds: float = DEFAULT_PARAMETER_TIMEOUT_SECONDS,
+    *,
+    injected_fix_type: float = SIM_GPS_LOSS_FIXTYPE,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    time_provider: Any = time,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> DegradedGpsRecoveryResult:
+    """Execute a trusted loss -> degraded GPS -> full recovery profile."""
+    if duration_seconds <= 0:
+        raise ValueError("duration_seconds must be greater than 0.")
+    if degraded_fix_type not in TRUSTED_DEGRADED_GPS_FIX_TYPES:
+        raise ValueError("degraded_fix_type must be a trusted degraded GPS fix type.")
+    if degraded_duration_seconds <= 0:
+        raise ValueError("degraded_duration_seconds must be greater than 0.")
+
+    original_fix_type_parameter: Optional[float] = None
+    restored_fix_type_parameter: Optional[float] = None
+
+    try:
+        original_fix_type_parameter = read_sim_parameter(
+            connection,
+            SIM_GPS_FIXTYPE_PARAMETER,
+            timeout_seconds,
+            time_provider=time_provider,
+        )
+        if progress_callback is not None:
+            progress_callback(
+                f"Original {SIM_GPS_FIXTYPE_PARAMETER}: {original_fix_type_parameter:g}"
+            )
+
+        disable_simulated_gps(
+            connection,
+            timeout_seconds,
+            fix_type_parameter=injected_fix_type,
+            progress_callback=progress_callback,
+            time_provider=time_provider,
+        )
+        loss_observation = wait_for_gps_loss(
+            connection,
+            timeout_seconds,
+            progress_callback=progress_callback,
+            time_provider=time_provider,
+        )
+
+        loss_started_at = time_provider.monotonic()
+        _sleep_until(
+            loss_started_at + duration_seconds,
+            time_provider=time_provider,
+            sleeper=sleeper,
+        )
+        actual_loss_duration_seconds = time_provider.monotonic() - loss_started_at
+
+        if progress_callback is not None:
+            progress_callback(f"Restoring degraded GPS fix type: {degraded_fix_type}")
+
+        set_sim_parameter(
+            connection,
+            SIM_GPS_FIXTYPE_PARAMETER,
+            float(degraded_fix_type),
+            timeout_seconds,
+            time_provider=time_provider,
+        )
+        degraded_observation = wait_for_degraded_gps_recovery(
+            connection,
+            degraded_fix_type,
+            timeout_seconds,
+            progress_callback=progress_callback,
+            time_provider=time_provider,
+        )
+
+        degraded_started_at = time_provider.monotonic()
+        _sleep_until(
+            degraded_started_at + degraded_duration_seconds,
+            time_provider=time_provider,
+            sleeper=sleeper,
+        )
+        actual_degraded_duration_seconds = time_provider.monotonic() - degraded_started_at
+
+        restore_simulated_gps(
+            connection,
+            original_fix_type_parameter,
+            timeout_seconds,
+            progress_callback=progress_callback,
+            time_provider=time_provider,
+        )
+        restored_fix_type_parameter = original_fix_type_parameter
+
+        final_recovery_observation = wait_for_gps_recovery(
+            connection,
+            timeout_seconds,
+            progress_callback=progress_callback,
+            time_provider=time_provider,
+        )
+
+        return DegradedGpsRecoveryResult(
+            original_fix_type_parameter=original_fix_type_parameter,
+            injected_fix_type_parameter=float(injected_fix_type),
+            restored_fix_type_parameter=restored_fix_type_parameter,
+            loss_observation=loss_observation,
+            degraded_observation=degraded_observation,
+            final_recovery_observation=final_recovery_observation,
+            requested_loss_duration_seconds=duration_seconds,
+            actual_loss_duration_seconds=actual_loss_duration_seconds,
+            degraded_fix_type_parameter=float(degraded_fix_type),
+            requested_degraded_duration_seconds=degraded_duration_seconds,
+            actual_degraded_duration_seconds=actual_degraded_duration_seconds,
+            gps_restored=True,
+        )
+    finally:
+        if (
+            original_fix_type_parameter is not None
+            and restored_fix_type_parameter is None
+        ):
+            restore_simulated_gps(
+                connection,
+                original_fix_type_parameter,
+                timeout_seconds,
+                progress_callback=progress_callback,
+                time_provider=time_provider,
+            )
+
+
 def inject_gps_outage(
     connection: Any,
     duration_seconds: float = 5.0,
     timeout_seconds: float = DEFAULT_PARAMETER_TIMEOUT_SECONDS,
     *,
+    injected_fix_type: float = SIM_GPS_LOSS_FIXTYPE,
     progress_callback: Optional[Callable[[str], None]] = None,
     time_provider: Any = time,
     sleeper: Callable[[float], None] = time.sleep,
@@ -398,6 +664,7 @@ def inject_gps_outage(
         disable_simulated_gps(
             connection,
             timeout_seconds,
+            fix_type_parameter=injected_fix_type,
             progress_callback=progress_callback,
             time_provider=time_provider,
         )
@@ -436,7 +703,7 @@ def inject_gps_outage(
         return GpsOutageResult(
             requested_duration_seconds=duration_seconds,
             original_fix_type_parameter=original_fix_type_parameter,
-            injected_fix_type_parameter=SIM_GPS_LOSS_FIXTYPE,
+            injected_fix_type_parameter=float(injected_fix_type),
             restored_fix_type_parameter=restored_fix_type_parameter,
             observed_loss_fix_type=loss_observation.fix_type,
             observed_loss_satellites=loss_observation.satellites_visible,

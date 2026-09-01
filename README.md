@@ -42,11 +42,23 @@ Trusted GPS-loss scenarios may now use deterministic local trigger types:
 - `between_waypoints`: projects current lat/lon onto the trusted mission leg and fires when clamped along-track progress reaches the requested fraction.
 - `waypoint_transition`: fires when mission telemetry advances into a requested sequence.
 
-Flight phases are explicit predicates over observed mode, armed state, relative altitude, and climb rate; free-form LLM descriptions never decide live trigger timing. As these trigger capabilities become trusted, campaign cases using them can become `EXECUTABLE`, while unsupported fault concepts such as repeated GPS loss or degraded GPS recovery remain `BLOCKED`.
+Flight phases are explicit predicates over observed mode, armed state, relative altitude, and climb rate; free-form LLM descriptions never decide live trigger timing. `waypoint_transition` proposals must include a concrete trusted mission sequence, such as entering sequence 3 in the default mission.
+
+## Trusted GPS fault capabilities
+
+Trusted GPS-loss scenarios may now use deterministic local fault types:
+
+- `gps_fix_loss`: one bounded GPS fix-loss interval using the trusted SITL GPS fix-type primitive.
+- `repeated_gps_loss`: exactly `count` bounded GPS outages, each fully restored and verified before the next outage, with a bounded recovery interval between events.
+- `degraded_gps_recovery`: one GPS loss interval followed by a trusted degraded fix-type stage (`degraded_fix_type: 2`) before restoring the exact original GPS fix type and verifying full recovery.
+
+Unsupported fault concepts such as wind, battery, or GPS position offset remain `BLOCKED`.
 
 Live SITL examples are intentionally manual and require an explicit execution flag:
 
 ```bash
 python src/mission_runner.py --execute-scenario --scenario scenarios/req_nav_001.yaml
+python src/mission_runner.py --execute-scenario --scenario scenarios/req_nav_001_repeated_gps_loss.yaml
+python src/mission_runner.py --execute-scenario --scenario scenarios/req_nav_001_degraded_gps_recovery.yaml
 python src/campaign.py --requirement-id REQ-NAV-001 --requirement-text "During an autonomous mission, a 5-second GPS loss shall not cause loss of the vehicle and the mission shall resume after GPS restoration." --output scenarios/generated/req_nav_001_campaign.proposed.yaml --overwrite
 ```

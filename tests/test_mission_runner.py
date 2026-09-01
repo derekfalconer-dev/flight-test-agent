@@ -533,6 +533,58 @@ class MissionRunnerTests(unittest.TestCase):
         self.assertTrue(evidence.landed_observed)
         self.assertTrue(evidence.disarmed_observed)
 
+    def test_execute_trusted_fault_dispatches_repeated_gps_loss(self):
+        calls = []
+        original = mission_runner.inject_repeated_gps_outage
+
+        def fake_repeated(*args, **kwargs):
+            calls.append((args, kwargs))
+            return "repeated-result"
+
+        try:
+            mission_runner.inject_repeated_gps_outage = fake_repeated
+            result = mission_runner.execute_trusted_fault(
+                "connection",
+                SimpleNamespace(
+                    type="repeated_gps_loss",
+                    duration_seconds=5.0,
+                    count=3,
+                    recovery_interval_seconds=30.0,
+                ),
+                timeout_seconds=1.0,
+            )
+        finally:
+            mission_runner.inject_repeated_gps_outage = original
+
+        self.assertEqual("repeated-result", result)
+        self.assertEqual(("connection", 5.0, 3, 30.0, 1.0), calls[0][0])
+
+    def test_execute_trusted_fault_dispatches_degraded_gps_recovery(self):
+        calls = []
+        original = mission_runner.inject_degraded_gps_recovery
+
+        def fake_degraded(*args, **kwargs):
+            calls.append((args, kwargs))
+            return "degraded-result"
+
+        try:
+            mission_runner.inject_degraded_gps_recovery = fake_degraded
+            result = mission_runner.execute_trusted_fault(
+                "connection",
+                SimpleNamespace(
+                    type="degraded_gps_recovery",
+                    duration_seconds=5.0,
+                    degraded_fix_type=2,
+                    degraded_duration_seconds=5.0,
+                ),
+                timeout_seconds=1.0,
+            )
+        finally:
+            mission_runner.inject_degraded_gps_recovery = original
+
+        self.assertEqual("degraded-result", result)
+        self.assertEqual(("connection", 5.0, 2, 5.0, 1.0), calls[0][0])
+
     def test_run_basic_flight_executes_operations_in_required_order(self):
         operations = []
         originals = (
